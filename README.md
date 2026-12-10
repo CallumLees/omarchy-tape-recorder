@@ -22,7 +22,10 @@ your computer is playing, or both.
   `sample-YYYYMMDD-HHMMSS.wav`.
 - **Sources**: the mic and speaker toggles in the header pick what to record:
   the microphone (on by default), system audio (off by default), or both
-  mixed. Remembered between sessions.
+  mixed. Remembered between sessions. If a source stops mid-take (a mic
+  unplugged, say), the header says which one stopped and why; with both
+  sources on the take carries on with the other, and with one it ends
+  there, keeping everything recorded up to that point.
 
 Clips are 48 kHz, 16-bit stereo WAV.
 

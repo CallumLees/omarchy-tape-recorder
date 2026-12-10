@@ -6,11 +6,14 @@
       monitor), the default input (--mic), or both mixed, into a 48 kHz
       16-bit stereo WAV at OUT. With neither flag it records --system. Prints one line per event on stdout:
         ready                 both recorders are running
-        p PEAK FRAMES         every 40 ms: peak 0..1 and frames written so far
+        p PEAK FRAMES         every 40 ms: peak 0..1 and frames covered so far
+        s SOURCE [REASON]     a source stopped (mic/system): the take carries
+                              on without it, or ends keeping what was recorded
         limit                 the length cap was reached; stopping
         done FRAMES           the WAV is closed and complete
         e MESSAGE             something went wrong (exit status 1)
-      SIGTERM, SIGINT or SIGHUP stops the take cleanly.
+      SIGTERM, SIGINT or SIGHUP stops the take cleanly. If a source stops
+      on its own, the take is kept up to that point.
 
   taperecorder trim SRC DST START END [--unique] [--clear-dir]
       Writes the part of SRC between START and END seconds to DST.
@@ -29,6 +32,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import wave
 
 RATE = 48000
@@ -127,16 +131,23 @@ def record(out, system, mic, max_seconds):
 
     wanted = []
     if system:
-        wanted.append(("@DEFAULT_MONITOR@", "System audio", "the system audio"))
+        wanted.append(("@DEFAULT_MONITOR@", "System audio", "the system audio", "system"))
     if mic:
-        wanted.append(("@DEFAULT_SOURCE@", "Microphone", "the microphone"))
+        wanted.append(("@DEFAULT_SOURCE@", "Microphone", "the microphone", "mic"))
     procs = []
     labels = []
+    kinds = []
+    errfiles = []
     try:
-        for device, name, label in wanted:
+        for device, name, label, kind in wanted:
+            # stderr goes to a temp file, not a pipe: it can never block
+            # parec, and its first line explains a source that stops.
+            err = tempfile.TemporaryFile()
             procs.append(subprocess.Popen(parec(device, name),
-                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+                                          stdout=subprocess.PIPE, stderr=err))
             labels.append(label)
+            kinds.append(kind)
+            errfiles.append(err)
     except FileNotFoundError:
         for p in procs:
             p.terminate()
@@ -148,10 +159,31 @@ def record(out, system, mic, max_seconds):
     alive = [True for _ in procs]
     pending = bytearray()
     frames = 0
+    peak_frames = 0
     max_frames = int(max_seconds * RATE) if max_seconds > 0 else 0
     failure = ""
 
     out_lines = Outbox()
+
+    def err_reason(i):
+        try:
+            errfiles[i].seek(0)
+            for line in errfiles[i].read(4096).decode("utf-8", "replace").splitlines():
+                line = line.strip()
+                if line:
+                    return line[:120]
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    def say_lost(i):
+        reason = err_reason(i)
+        if reason:
+            out_lines.say("s", kinds[i], reason)
+        else:
+            out_lines.say("s", kinds[i])
+        return reason
+
     w = wave.open(part, "wb")
     w.setnchannels(CHANNELS)
     w.setsampwidth(WIDTH)
@@ -162,7 +194,8 @@ def record(out, system, mic, max_seconds):
         while not stop["now"]:
             live = [fd for i, fd in enumerate(fds) if alive[i]]
             if not live:
-                failure = "The recorder stopped unexpectedly"
+                if frames == 0:
+                    failure = "The recorder stopped unexpectedly"
                 break
             out_lines.flush()
             try:
@@ -176,17 +209,35 @@ def record(out, system, mic, max_seconds):
                         bufs[i] += chunk
                     else:
                         alive[i] = False
-            if stop["now"] and not all(alive):
-                # Stopping, and the recorders went with us: keep what we have.
-                break
-            if len(procs) == 1 and not alive[0]:
-                failure = "Could not record " + labels[0]
-                break
-            if len(procs) == 2 and not all(alive):
+            if not all(alive):
+                if stop["now"]:
+                    # Stopping, and the recorders went with us: keep what we have.
+                    break
+                if len(procs) == 1:
+                    # The only source went away: end the take here, keeping
+                    # whatever was recorded.
+                    reason = say_lost(0)
+                    if frames == 0:
+                        failure = "Could not record " + labels[0]
+                        if reason:
+                            failure += ": " + reason
+                    break
+                if not any(alive):
+                    for i in range(len(procs)):
+                        say_lost(i)
+                    if frames == 0:
+                        failure = "The recorders stopped unexpectedly"
+                    break
                 # One source went away: carry on with the other.
                 keep = 0 if alive[0] else 1
-                procs[1 - keep].wait()
-                procs, fds, bufs, alive, labels = [procs[keep]], [fds[keep]], [bufs[keep]], [True], [labels[keep]]
+                lost = 1 - keep
+                say_lost(lost)
+                try:
+                    procs[lost].wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    procs[lost].terminate()
+                procs, fds, bufs, alive, labels, kinds, errfiles = \
+                    [procs[keep]], [fds[keep]], [bufs[keep]], [True], [labels[keep]], [kinds[keep]], [errfiles[keep]]
 
             if len(bufs) == 1:
                 n = len(bufs[0]) // FRAME * FRAME
@@ -217,7 +268,8 @@ def record(out, system, mic, max_seconds):
                 block = samples(pending[:BLOCK])
                 del pending[:BLOCK]
                 peak = max(max(block), -min(block)) / 32768.0
-                out_lines.say("p", "%.4f" % min(1.0, peak), frames)
+                peak_frames += BLOCK_FRAMES
+                out_lines.say("p", "%.4f" % min(1.0, peak), peak_frames)
             if max_frames and frames >= max_frames:
                 out_lines.say("limit")
                 break
@@ -233,7 +285,7 @@ def record(out, system, mic, max_seconds):
         w.close()
         out_lines.close()
 
-    if failure or frames == 0:
+    if frames == 0:
         try:
             os.remove(part)
         except OSError:
@@ -258,15 +310,13 @@ def unique_path(path):
 def trim(src, dst, start, end, unique, clear_dir):
     folder = os.path.dirname(os.path.abspath(dst))
     os.makedirs(folder, exist_ok=True)
+    # Snapshot the clips to clear, but delete them only once the source is
+    # open and the range is known to be usable: a failed trim must not
+    # destroy the previous clip.
+    doomed = []
     if clear_dir:
-        for name in os.listdir(folder):
-            if name.startswith("sample-") and name.endswith(".wav"):
-                try:
-                    os.remove(os.path.join(folder, name))
-                except OSError:
-                    pass
-    if unique:
-        dst = unique_path(dst)
+        doomed = [name for name in os.listdir(folder)
+                  if name.startswith("sample-") and name.endswith(".wav")]
     with wave.open(src, "rb") as r:
         rate = r.getframerate()
         total = r.getnframes()
@@ -274,13 +324,24 @@ def trim(src, dst, start, end, unique, clear_dir):
         last = max(first, min(total, int(round(end * rate))))
         if last - first < 1:
             raise ValueError("The selection is empty")
-        r.setpos(first)
-        data = r.readframes(last - first)
         params = r.getparams()
-    part = dst + ".part"
-    with wave.open(part, "wb") as w:
-        w.setparams(params)
-        w.writeframes(data)
+        for name in doomed:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+        if unique:
+            dst = unique_path(dst)
+        r.setpos(first)
+        part = dst + ".part"
+        remaining = last - first
+        chunk = rate if rate > 0 else 65536
+        with wave.open(part, "wb") as w:
+            w.setparams(params)
+            while remaining > 0:
+                n = min(remaining, chunk)
+                w.writeframes(r.readframes(n))
+                remaining -= n
     os.replace(part, dst)
     return {"ok": True, "path": dst, "seconds": (last - first) / float(rate)}
 
@@ -295,7 +356,11 @@ def main(argv):
         system = "--system" in args or not mic
         max_seconds = 0.0
         if "--max-seconds" in args:
-            max_seconds = float(args[args.index("--max-seconds") + 1])
+            try:
+                max_seconds = float(args[args.index("--max-seconds") + 1])
+            except (IndexError, ValueError):
+                say("e", "Bad --max-seconds value")
+                return 2
         paths = [a for i, a in enumerate(args)
                  if not a.startswith("--") and (i == 0 or args[i - 1] != "--max-seconds")]
         if not paths:
