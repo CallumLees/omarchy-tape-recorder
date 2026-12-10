@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Tape Recorder's audio helper. Standard library only; records through parec.
+
+  taperecorder record OUT [--system] [--mic] [--max-seconds N]
+      Records what the computer is playing (--system, the default output's
+      monitor), the default input (--mic), or both mixed, into a 48 kHz
+      16-bit stereo WAV at OUT. With neither flag it records --system. Prints one line per event on stdout:
+        ready                 both recorders are running
+        p PEAK FRAMES         every 40 ms: peak 0..1 and frames written so far
+        limit                 the length cap was reached; stopping
+        done FRAMES           the WAV is closed and complete
+        e MESSAGE             something went wrong (exit status 1)
+      SIGTERM, SIGINT or SIGHUP stops the take cleanly.
+
+  taperecorder trim SRC DST START END [--unique] [--clear-dir]
+      Writes the part of SRC between START and END seconds to DST.
+      --unique adds -2, -3... when DST exists. --clear-dir first removes
+      the other sample-*.wav files in DST's folder (for the drag clip).
+      Prints a JSON object: {"ok": true, "path": ..., "seconds": ...}.
+
+  taperecorder discard PATH...
+      Removes the given cache files, if they exist.
+"""
+
+import array
+import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import wave
+
+RATE = 48000
+CHANNELS = 2
+WIDTH = 2
+FRAME = CHANNELS * WIDTH
+BLOCK_FRAMES = RATE // 25          # 40 ms per peak
+BLOCK = BLOCK_FRAMES * FRAME
+MAX_LAG = RATE * FRAME // 2        # pad the slower recorder past half a second
+
+
+def say(*parts):
+    try:
+        print(" ".join(str(p) for p in parts), flush=True)
+    except (BrokenPipeError, ValueError):
+        pass
+
+
+class Outbox:
+    """Event lines for the shell while recording. Never blocks: if the shell
+    is busy and the pipe is full, lines wait here, so parec keeps being read
+    and no audio is dropped. Each line is one write under PIPE_BUF, so a
+    line is never split."""
+
+    def __init__(self):
+        self.lines = []
+        self.fd = sys.stdout.fileno()
+        try:
+            os.set_blocking(self.fd, False)
+            self.ok = True
+        except OSError:
+            self.ok = False
+
+    def say(self, *parts):
+        self.lines.append((" ".join(str(p) for p in parts) + "\n").encode())
+        self.flush()
+
+    def flush(self):
+        while self.lines:
+            try:
+                os.write(self.fd, self.lines[0])
+            except BlockingIOError:
+                return
+            except (BrokenPipeError, OSError):
+                self.lines = []
+                return
+            del self.lines[0]
+
+    def close(self):
+        try:
+            os.set_blocking(self.fd, True)
+        except OSError:
+            pass
+        self.flush()
+
+
+def parec(device, name):
+    return [
+        "parec", "--device=" + device, "--format=s16le", "--rate=%d" % RATE,
+        "--channels=%d" % CHANNELS, "--latency-msec=20",
+        "--client-name=Tape Recorder", "--stream-name=" + name,
+    ]
+
+
+def samples(data):
+    a = array.array("h")
+    a.frombytes(bytes(data))
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a
+
+
+def to_bytes(a):
+    if sys.byteorder != "little":
+        a = array.array("h", a)
+        a.byteswap()
+    return a.tobytes()
+
+
+def mix(a, b):
+    lo, hi = -32768, 32767
+    return array.array("h", (lo if s < lo else hi if s > hi else s
+                             for s in map(int.__add__, a, b)))
+
+
+def record(out, system, mic, max_seconds):
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    part = out + ".part"
+    stop = {"now": False}
+
+    def on_signal(_sig, _frame):
+        stop["now"] = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+
+    wanted = []
+    if system:
+        wanted.append(("@DEFAULT_MONITOR@", "System audio", "the system audio"))
+    if mic:
+        wanted.append(("@DEFAULT_SOURCE@", "Microphone", "the microphone"))
+    procs = []
+    labels = []
+    try:
+        for device, name, label in wanted:
+            procs.append(subprocess.Popen(parec(device, name),
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            labels.append(label)
+    except FileNotFoundError:
+        for p in procs:
+            p.terminate()
+        say("e", "parec was not found (it comes with PipeWire's PulseAudio support)")
+        return 1
+
+    fds = [p.stdout.fileno() for p in procs]
+    bufs = [bytearray() for _ in procs]
+    alive = [True for _ in procs]
+    pending = bytearray()
+    frames = 0
+    max_frames = int(max_seconds * RATE) if max_seconds > 0 else 0
+    failure = ""
+
+    out_lines = Outbox()
+    w = wave.open(part, "wb")
+    w.setnchannels(CHANNELS)
+    w.setsampwidth(WIDTH)
+    w.setframerate(RATE)
+    said_ready = False
+
+    try:
+        while not stop["now"]:
+            live = [fd for i, fd in enumerate(fds) if alive[i]]
+            if not live:
+                failure = "The recorder stopped unexpectedly"
+                break
+            out_lines.flush()
+            try:
+                ready, _, _ = select.select(live, [], [], 0.25)
+            except InterruptedError:
+                continue
+            for i, fd in enumerate(fds):
+                if fd in ready:
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        bufs[i] += chunk
+                    else:
+                        alive[i] = False
+            if stop["now"] and not all(alive):
+                # Stopping, and the recorders went with us: keep what we have.
+                break
+            if len(procs) == 1 and not alive[0]:
+                failure = "Could not record " + labels[0]
+                break
+            if len(procs) == 2 and not all(alive):
+                # One source went away: carry on with the other.
+                keep = 0 if alive[0] else 1
+                procs[1 - keep].wait()
+                procs, fds, bufs, alive, labels = [procs[keep]], [fds[keep]], [bufs[keep]], [True], [labels[keep]]
+
+            if len(bufs) == 1:
+                n = len(bufs[0]) // FRAME * FRAME
+                data = bytes(bufs[0][:n])
+                del bufs[0][:n]
+            else:
+                a, b = bufs
+                if len(a) - len(b) > MAX_LAG:
+                    b += bytes(len(a) - len(b))
+                elif len(b) - len(a) > MAX_LAG:
+                    a += bytes(len(b) - len(a))
+                n = min(len(a), len(b)) // FRAME * FRAME
+                data = to_bytes(mix(samples(a[:n]), samples(b[:n]))) if n else b""
+                del a[:n]
+                del b[:n]
+
+            if not data:
+                continue
+            if not said_ready:
+                out_lines.say("ready")
+                said_ready = True
+            if max_frames and frames + len(data) // FRAME > max_frames:
+                data = data[:(max_frames - frames) * FRAME]
+            w.writeframesraw(data)
+            frames += len(data) // FRAME
+            pending += data
+            while len(pending) >= BLOCK:
+                block = samples(pending[:BLOCK])
+                del pending[:BLOCK]
+                peak = max(max(block), -min(block)) / 32768.0
+                out_lines.say("p", "%.4f" % min(1.0, peak), frames)
+            if max_frames and frames >= max_frames:
+                out_lines.say("limit")
+                break
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        w.close()
+        out_lines.close()
+
+    if failure or frames == 0:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        say("e", failure or "No audio came through")
+        return 1
+    os.replace(part, out)
+    say("done", frames)
+    return 0
+
+
+def unique_path(path):
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    i = 2
+    while os.path.exists("%s-%d%s" % (stem, i, ext)):
+        i += 1
+    return "%s-%d%s" % (stem, i, ext)
+
+
+def trim(src, dst, start, end, unique, clear_dir):
+    folder = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(folder, exist_ok=True)
+    if clear_dir:
+        for name in os.listdir(folder):
+            if name.startswith("sample-") and name.endswith(".wav"):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+    if unique:
+        dst = unique_path(dst)
+    with wave.open(src, "rb") as r:
+        rate = r.getframerate()
+        total = r.getnframes()
+        first = max(0, min(total, int(round(start * rate))))
+        last = max(first, min(total, int(round(end * rate))))
+        if last - first < 1:
+            raise ValueError("The selection is empty")
+        r.setpos(first)
+        data = r.readframes(last - first)
+        params = r.getparams()
+    part = dst + ".part"
+    with wave.open(part, "wb") as w:
+        w.setparams(params)
+        w.writeframes(data)
+    os.replace(part, dst)
+    return {"ok": True, "path": dst, "seconds": (last - first) / float(rate)}
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write(__doc__)
+        return 2
+    cmd, args = argv[1], argv[2:]
+    if cmd == "record":
+        mic = "--mic" in args
+        system = "--system" in args or not mic
+        max_seconds = 0.0
+        if "--max-seconds" in args:
+            max_seconds = float(args[args.index("--max-seconds") + 1])
+        paths = [a for i, a in enumerate(args)
+                 if not a.startswith("--") and (i == 0 or args[i - 1] != "--max-seconds")]
+        if not paths:
+            say("e", "No output file given")
+            return 2
+        return record(paths[0], system, mic, max_seconds)
+    if cmd == "trim":
+        flags = {a for a in args if a.startswith("--")}
+        rest = [a for a in args if not a.startswith("--")]
+        try:
+            result = trim(rest[0], rest[1], float(rest[2]), float(rest[3]),
+                          "--unique" in flags, "--clear-dir" in flags)
+        except (IndexError, ValueError, OSError, wave.Error, EOFError) as err:
+            print(json.dumps({"ok": False, "error": str(err) or "Could not trim"}), flush=True)
+            return 1
+        print(json.dumps(result), flush=True)
+        return 0
+    if cmd == "discard":
+        for path in args:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
