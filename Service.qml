@@ -31,7 +31,7 @@ Item {
   property string folderSetting: ""
   property int maxMinutes: 10
   readonly property string saveFolder: folderSetting !== "" ? expandHome(folderSetting) : home + "/Music/sampleplugin"
-  readonly property string saveFolderLabel: home !== "" && saveFolder.indexOf(home) === 0 ? "~" + saveFolder.slice(home.length) : saveFolder
+  readonly property string saveFolderLabel: home !== "" && (saveFolder === home || saveFolder.indexOf(home + "/") === 0) ? "~" + saveFolder.slice(home.length) : saveFolder
 
   // ---- remembered between sessions
   // Sources: the microphone is on and system audio off until changed.
@@ -66,6 +66,7 @@ Item {
   property string error: ""
 
   signal saved(string path)
+  signal copied()
 
   function expandHome(path) {
     var p = String(path || "").trim()
@@ -84,7 +85,7 @@ Item {
   function configure(folder, minutes) {
     folderSetting = String(folder || "")
     var m = Number(minutes)
-    maxMinutes = isFinite(m) && m > 0 ? Math.min(60, Math.round(m)) : 10
+    maxMinutes = isFinite(m) && m > 0 ? Math.min(60, Math.max(1, Math.round(m))) : 10
   }
 
   function saveSources() {
@@ -160,6 +161,14 @@ Item {
       duration = (Number(parts[1]) || 0) / rate
     } else if (kind === "limit") {
       status = "stopping"
+    } else if (kind === "s") {
+      // A source stopped: what is still in the take is the truth from here.
+      var lost = parts[1] === "mic" ? "Microphone" : "System audio"
+      if (parts[1] === "mic") micInTake = false
+      else if (parts[1] === "system") systemInTake = false
+      var reason = parts.slice(2).join(" ")
+      error = lost + " stopped" + (reason !== "" ? ": " + reason : "")
+        + (micInTake || systemInTake ? " — recording continues without it" : " — saved what was recorded")
     } else if (kind === "e") {
       error = parts.slice(1).join(" ")
     }
@@ -171,8 +180,11 @@ Item {
       status = "review"
       prepareClip()
     } else {
+      // A quick cancel (stop pressed before any audio arrived) is not an error.
+      var cancelled = status === "stopping" && error === "No audio came through"
       status = "idle"
-      if (error === "") error = "Recording stopped unexpectedly"
+      if (cancelled) error = ""
+      else if (error === "") error = "Recording stopped unexpectedly"
     }
   }
 
@@ -243,6 +255,12 @@ Item {
   function discard() {
     if (recording) return
     stopPreview()
+    // In-flight cuts/saves belong to the take being dropped: stop them and
+    // invalidate their results so they cannot resurrect clipPath/lastSaved.
+    clipGeneration++
+    clipJob.pending = false
+    if (clipJob.running) clipJob.running = false
+    if (saveJob.running) saveJob.running = false
     status = "idle"
     peaks = []
     peakRevision++
@@ -259,8 +277,9 @@ Item {
   }
 
   function copyClip() {
-    if (!clipReady) return
-    Quickshell.execDetached(["wl-copy", "--type", "text/uri-list", "file://" + encodeURI(clipPath)])
+    if (!clipReady || copier.running) return
+    copier.command = ["wl-copy", "--type", "text/uri-list", "file://" + encodeURI(clipPath)]
+    copier.running = true
   }
 
   function openFolder() {
@@ -335,6 +354,8 @@ Item {
         if (r && r.ok && root.hasTake && clipJob.generation === root.clipGeneration) {
           root.clipPath = String(r.path)
           root.clipReady = !clipTimer.running
+        } else if (root.hasTake && clipJob.generation === root.clipGeneration && !clipJob.pending) {
+          root.error = r && r.error ? "Could not cut the clip: " + r.error : "Could not cut the clip"
         }
       }
     }
@@ -349,6 +370,7 @@ Item {
     id: saveJob
     stdout: StdioCollector {
       onStreamFinished: {
+        if (!root.hasTake) return
         var r = null
         try { r = JSON.parse(String(text || "").trim()) } catch (e) {}
         if (r && r.ok) {
@@ -363,7 +385,20 @@ Item {
 
   Process {
     id: player
-    onExited: root.playing = false
+    // A preview we stopped on purpose clears `playing` first (stopPreview),
+    // so a nonzero exit seen while still playing is a genuine failure.
+    onExited: function(code) {
+      if (code !== 0 && root.playing) root.error = "Could not play the preview"
+      root.playing = false
+    }
+  }
+
+  Process {
+    id: copier
+    onExited: function(code) {
+      if (code === 0) root.copied()
+      else root.error = "Could not copy the clip"
+    }
   }
 
   Process { id: cleanup }

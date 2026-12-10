@@ -2,6 +2,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Clock.js" as Clock
 
 // The popout. Three moments, one screen:
 //   idle       the record button, the mic toggle, where clips go
@@ -45,20 +46,13 @@ Item {
       if (root.service && root.service.lastSaved !== "")
         root.notify(0xF012C, "Saved to " + root.service.saveFolderLabel)
     }
+    function onCopied() {
+      root.notify(0xF018F, "Copied · paste into any folder with Ctrl+V")
+    }
   }
 
   implicitWidth: Style.space(440)
   implicitHeight: column.implicitHeight
-
-  function clock(seconds, tenths) {
-    var s = Math.max(0, seconds || 0)
-    var m = Math.floor(s / 60)
-    var rest = s - m * 60
-    var whole = Math.floor(rest)
-    var text = m + ":" + (whole < 10 ? "0" : "") + whole
-    if (tenths) text += "." + Math.floor((rest - whole) * 10)
-    return text
-  }
 
   // Keyboard: Enter or Space records and stops (and previews a take),
   // S saves, M toggles the microphone, Delete or X drops the take.
@@ -205,7 +199,7 @@ Item {
         Text {
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
-          text: root.clock(root.service ? root.service.elapsed : 0, true)
+          text: Clock.format(root.service ? root.service.elapsed : 0, true)
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
@@ -238,7 +232,7 @@ Item {
           id: startLabel
           x: Math.max(-deck.takeStart + Style.space(2), (root.service ? root.service.cropStart : 0) * parent.width - implicitWidth / 2)
           textFormat: Text.PlainText
-          text: root.service ? root.clock(root.service.cropStart * root.service.duration, true) : ""
+          text: root.service ? Clock.format(root.service.cropStart * root.service.duration, true) : ""
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -247,7 +241,7 @@ Item {
         Text {
           x: Math.min(parent.width - implicitWidth / 2, (root.service ? root.service.cropEnd : 1) * parent.width - implicitWidth / 2)
           textFormat: Text.PlainText
-          text: root.service ? root.clock(root.service.cropEnd * root.service.duration, true) : ""
+          text: root.service ? Clock.format(root.service.cropEnd * root.service.duration, true) : ""
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -311,14 +305,12 @@ Item {
           filePath: root.service ? root.service.clipPath : ""
           ready: root.service ? root.service.clipReady : false
           label: root.service ? root.service.clipName : ""
-          detail: root.service ? root.clock(root.service.clipSeconds, true) + " · WAV" : ""
+          detail: root.service ? Clock.format(root.service.clipSeconds, true) + " · WAV" : ""
           foreground: root.foreground
           accent: root.accent
           fontFamily: root.fontFamily
           onCopyRequested: {
-            if (!root.service) return
-            root.service.copyClip()
-            root.notify(0xF018F, "Copied · paste into any folder with Ctrl+V")
+            if (root.service) root.service.copyClip()
           }
           onDragBegan: if (root.service) root.service.copyClip()
           onDropped: {

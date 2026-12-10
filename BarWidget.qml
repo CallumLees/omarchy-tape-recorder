@@ -2,6 +2,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Clock.js" as Clock
 
 // Bar icon and popout. One per monitor; the recorder itself lives in
 // Service.qml so a take carries on with the popout closed.
@@ -28,12 +29,6 @@ Panel {
 
   function pushSettings() {
     if (serviceFits) service.configure(setting("folder", ""), setting("maxMinutes", 10))
-  }
-
-  function clock(seconds) {
-    var s = Math.max(0, Math.floor(seconds || 0))
-    var m = Math.floor(s / 60)
-    return m + ":" + (s % 60 < 10 ? "0" : "") + (s % 60)
   }
 
   implicitWidth: button.implicitWidth
@@ -70,10 +65,10 @@ Panel {
         color: "transparent"
       }
     }
-    labelText: root.recording && !root.vertical ? root.clock(root.service.elapsed) : ""
+    labelText: root.recording && !root.vertical ? Clock.format(root.service.elapsed, false) : ""
     tooltipText: {
       if (!root.serviceFits) return "Tape Recorder"
-      if (root.recording) return "Recording " + root.clock(root.service.elapsed) + " · right-click to stop"
+      if (root.recording) return "Recording " + Clock.format(root.service.elapsed, false) + " · right-click to stop"
       if (root.service.hasTake) return "Tape Recorder · clip ready"
       return "Tape Recorder · right-click to record"
     }

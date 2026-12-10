@@ -103,12 +103,8 @@ BorderSurface {
       "text/uri-list": root.fileUrl + "\r\n",
       "text/plain": root.filePath
     })
-    Drag.onDragStarted: {
-      console.log("taperecorder: drag started", root.filePath)
-      root.dragBegan()
-    }
+    Drag.onDragStarted: root.dragBegan()
     Drag.onDragFinished: function(action) {
-      console.log("taperecorder: drag finished, action", action)
       if (action !== Qt.IgnoreAction) root.dropped()
     }
   }
@@ -129,7 +125,6 @@ BorderSurface {
     target: null
     enabled: root.ready
     dragThreshold: Style.space(5)
-    onActiveChanged: console.log("taperecorder: drag handler", active ? "active" : "released")
   }
 
   PanelToolTip {

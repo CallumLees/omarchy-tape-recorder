@@ -76,8 +76,8 @@ Item {
       Repeater {
         model: 3
         delegate: Rectangle {
-          readonly property real reach: root.reelR * 0.62
-          width: root.sw * 0.85
+          readonly property real reach: root.reelR * 0.78
+          width: root.sw * 0.62
           height: reach + width / 2
           radius: width / 2
           x: root.reelR - width / 2
