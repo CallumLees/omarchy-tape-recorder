@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "clumzeez.taperecorder",
   "name": "Tape Recorder",
-  "version": "0.3.0",
+  "version": "0.3.9",
   "author": "Callum Lees",
   "license": "MIT",
-  "description": "Two tape reels in your bar for sampling your mic, your computer's audio, or both. Hit record and the reels spin while the tape between them pleats into the live waveform, drag across it to select a part, then drag the clip into a folder or save it to ~/Music/sampleplugin. Right-click the reels to start and stop recording in the background.",
+  "description": "Two tape reels in your bar for sampling your mic, your computer's audio, or both. Hit record and the reels spin while the tape between them folds into the live waveform, drag across it to select a part, then drag the clip into a folder or save it to ~/Music/sampleplugin. Right-click the reels to start and stop recording in the background.",
   "kinds": [
     "service",
     "bar-widget"

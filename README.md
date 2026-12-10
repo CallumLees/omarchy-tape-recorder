@@ -6,10 +6,13 @@ your computer is playing, or both.
 - **Record**: one big button. Or right-click the bar icon to start and stop
   without opening anything. Recording keeps going with the popout closed; the
   bar reels turn red and spin, and the running time shows beside them.
-- **Watch it**: in the popout the tape leaves the top of one reel and pleats
-  back and forth between the two: straight up-and-down runs joined by
-  rounded folds, each as tall as the sound is loud. The whole take always
-  stays on the tape; as it grows, the pleats pack tighter.
+- **Watch it**: in the popout the tape runs off the rim of one reel and
+  folds up and down between the two, each fold reaching as far as the sound
+  is loud. New folds drop in with a soft bounce; they stand near-upright and
+  never cross each other. The whole take always stays on the tape; as it
+  grows, it zooms out: the folds get closer and thinner, then their tops
+  and bottoms warp onto a smooth, rounded waveform, so a long take reads
+  like a tightly folded noodle seen from far away.
 - **Select**: press anywhere on the tape and drag left or right to pick the
   part you want; the handles nudge either end. Preview with the play button
   (or Space).

@@ -4,22 +4,21 @@ import qs.Commons as Commons
 import "TapeRibbon.js" as Ribbon
 
 // Two equal reels and the tape between them, and the tape is the waveform.
-// The tape leaves the top of the left reel, runs level, pleats back and forth
-// across the gap between the reels (straight vertical runs, rounded folds,
-// each fold as far out as the audio is loud), then runs level into the top
+// The tape runs off the rim of the left reel, level, then folds up and down
+// in the gap: near-upright runs with round folds, each reaching as far
+// from the centre line as the audio is loud. Then it runs level onto the rim
 // of the right reel. TapeRibbon.js draws it.
 //
 //   idle    still reels, plain level tape
-//   live    new pleats come off the right; the whole take stays on the tape
-//           and the pleats pack tighter as it grows
+//   live    new folds drop in on the right and settle; the whole take stays
+//           on the tape, zooming out evenly as it grows: folds get closer,
+//           thinner, then warp onto a smooth rounded waveform
 //   full    the whole take, with a selection: drag across the tape to pick
 //           it, or nudge either edge with its handle
 //
-// The pleats are animated: every run glides to its place and height with
-// time-based easing, new runs swing open out of the one before, and as the
-// take grows the runs slide closer together. Painting runs every frame only
-// while something moves and the popout is shown; a still or closed popout
-// costs nothing.
+// Every fold springs to its place and height (time based), so it never
+// snaps. Painting runs every frame only while something moves and the
+// popout is shown; a still or closed popout costs nothing.
 Item {
   id: root
 
@@ -45,7 +44,7 @@ Item {
   }
   readonly property color opaqueSurface: Qt.rgba(surface.r, surface.g, surface.b, 1)
   readonly property color faceColor: Qt.rgba(accent.r, accent.g, accent.b, 1)
-  readonly property color edgeColor: mixColor(faceColor, Qt.rgba(0, 0, 0, 1), 0.55)
+  readonly property color edgeColor: mixColor(faceColor, Qt.rgba(0, 0, 0, 1), 0.72)
   readonly property color dimFaceColor: mixColor(faceColor, opaqueSurface, 0.62)
   readonly property color dimEdgeColor: mixColor(edgeColor, opaqueSurface, 0.62)
   readonly property color packColor: mixColor(faceColor, opaqueSurface, 0.78)
@@ -64,29 +63,33 @@ Item {
   // No Math here: this binding is first evaluated during creation, where
   // Math.max came back undefined in Quickshell (tape drew 0 px wide).
   readonly property real tapeWidth: Style.spaceReal(2.4) > 2 ? Style.spaceReal(2.4) : 2
-  readonly property real amplitude: Math.min(tapeY - Style.space(4), height - tapeY - Style.space(4))
+  // Room above for the running time, so the pile never covers it.
+  readonly property real amplitude: Math.min(tapeY - Style.space(17), height - tapeY - Style.space(4))
   // The gap the pleats fill.
   readonly property real spanStart: leftHubX + flangeR + Style.space(8)
   readonly property real spanEnd: rightHubX - flangeR - Style.space(8)
   readonly property real spanWidth: Math.max(1, spanEnd - spanStart)
   readonly property real tapeMidY: tapeY
-  readonly property real runPitch: tapeWidth * 1.9
-  readonly property real runPitchMax: tapeWidth * 3.4
+  readonly property real runPitchMax: tapeWidth * 5.0
   readonly property real leadRadius: Style.spaceReal(10)
   readonly property int arrivedCount: (revision >= 0 && peaks ? peaks.length : 0)
 
-  // Where every run should be. The selection maps linearly onto a..b.
-  readonly property var tapeTarget: Ribbon.targets({
-    x0: spanStart, x1: spanEnd, peaks: peaks,
-    count: mode === "idle" ? 0 : arrivedCount,
-    amplitude: amplitude, pitch: runPitch, maxPitch: runPitchMax
-  })
-  readonly property real takeStart: tapeTarget.a
-  readonly property real takeWidth: Math.max(1, tapeTarget.b - tapeTarget.a)
+  function geom() {
+    return { x0: spanStart, x1: spanEnd, peaks: peaks,
+             count: mode === "idle" ? 0 : arrivedCount,
+             amplitude: amplitude, maxPitch: runPitchMax }
+  }
 
-  // Where every run is on screen; eased toward tapeTarget each frame.
+  // The take's runs (stable once laid down) and where each is on screen.
+  // layoutRev bumps whenever it changes, for the bindings that read it.
   property var shown: Ribbon.newState()
+  property int layoutRev: 0
   property bool easing: false
+  readonly property real takeStart: layoutRev >= 0 ? shown.T.a : 0
+  readonly property real takeWidth: layoutRev >= 0 ? Math.max(1, shown.T.b - shown.T.a) : 1
+  // The selection and playhead are linear in time along the tape.
+  function xAt(f) { return layoutRev >= 0 ? Ribbon.fracToX(shown, f) : 0 }
+  function fracAt(x) { return Ribbon.xToFrac(shown, x) }
 
   property real reelAngle: 0
 
@@ -99,11 +102,12 @@ Item {
     onTriggered: {
       var dt = Math.min(0.1, frameTime)
       if (Style.reduceMotion) {
-        Ribbon.snap(root.shown, root.tapeTarget)
+        Ribbon.snap(root.shown, root.geom())
         root.easing = false
       } else {
-        root.easing = Ribbon.step(root.shown, root.tapeTarget, dt, 9)
+        root.easing = Ribbon.advance(root.shown, root.geom(), dt)
       }
+      root.layoutRev++
       if (root.spinning && !Style.reduceMotion)
         root.reelAngle = (root.reelAngle + 140 * dt) % 360
       tape.requestPaint()
@@ -112,9 +116,12 @@ Item {
 
   function repaint() { tape.requestPaint() }
   // Jump straight to the take when the popout opens; glide while it is open.
-  function settle() { Ribbon.snap(shown, tapeTarget); easing = false; repaint() }
+  function settle() { Ribbon.snap(shown, geom()); easing = false; layoutRev++; repaint() }
+  function takeChanged() { if (active && visible) easing = true; else settle() }
   Component.onCompleted: settle()
-  onTapeTargetChanged: { if (active && visible) easing = true; else settle() }
+  onArrivedCountChanged: takeChanged()
+  onModeChanged: takeChanged()
+  onAmplitudeChanged: settle()
   onSelectionStartChanged: repaint()
   onSelectionEndChanged: repaint()
   onAccentChanged: repaint()
@@ -224,13 +231,18 @@ Item {
       Ribbon.paint(ctx, {
         w: width, h: height,
         cy: root.tapeY, leftX: root.leftHubX, rightX: root.rightHubX,
+        rimR: root.packR - root.tapeWidth / 2, rimY: root.reelY,
+        x0: root.spanStart - Style.space(4), x1: root.spanEnd + Style.space(4),
+        pitch: root.shown.T.pitch,
         xs: root.shown.xs, hs: root.shown.hs, gs: root.shown.gs,
-        lead: root.leadRadius, a: root.tapeTarget.a, b: root.tapeTarget.b,
+        lead: root.leadRadius, a: root.shown.T.a, b: root.shown.T.b,
         tapeWidth: root.tapeWidth,
         edgeWidth: Math.max(0.6, Style.spaceReal(0.8)),
         selStart: root.mode === "full" ? root.selectionStart : null,
         selEnd: root.mode === "full" ? root.selectionEnd : null,
-        colors: { face: root.css(root.faceColor), edge: root.css(root.edgeColor),
+        selA: root.mode === "full" ? Ribbon.fracToX(root.shown, root.selectionStart) : undefined,
+        selB: root.mode === "full" ? Ribbon.fracToX(root.shown, root.selectionEnd) : undefined,
+        colors: { face: root.css(root.faceColor), edge: root.css(root.edgeColor), bg: root.css(root.opaqueSurface),
                   dimFace: root.css(root.dimFaceColor), dimEdge: root.css(root.dimEdgeColor) }
       })
     }
@@ -245,11 +257,11 @@ Item {
     visible: root.mode === "full"
     enabled: visible
 
-    readonly property real startX: root.selectionStart * width
-    readonly property real endX: root.selectionEnd * width
+    readonly property real startX: root.xAt(root.selectionStart) - root.takeStart
+    readonly property real endX: root.xAt(root.selectionEnd) - root.takeStart
     readonly property real reach: root.amplitude + Style.space(4)
 
-    function fractionAt(px) { return Math.max(0, Math.min(1, px / width)) }
+    function fractionAt(px) { return Math.max(0, Math.min(1, root.fracAt(px + root.takeStart))) }
 
     // Press anywhere on the tape and drag either way: where you pressed is
     // one end, where you are is the other. A plain click leaves it alone.
@@ -282,7 +294,7 @@ Item {
 
     Rectangle {
       visible: root.playing
-      x: crop.startX + (crop.endX - crop.startX) * root.playProgress - width / 2
+      x: root.xAt(root.selectionStart + (root.selectionEnd - root.selectionStart) * root.playProgress) - root.takeStart - width / 2
       y: root.tapeY - crop.reach
       width: Math.max(1.5, Style.spaceReal(2))
       height: crop.reach * 2
