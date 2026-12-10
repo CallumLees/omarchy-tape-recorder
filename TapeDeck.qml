@@ -52,7 +52,7 @@ Item {
   readonly property color hubColor: spinning && mode === "live" ? tint : Qt.rgba(foreground.r, foreground.g, foreground.b, 0.9)
 
   // ---- geometry: the tape line sits on the reels' tops
-  readonly property real tapeY: Math.round(height * 0.42)
+  readonly property real tapeY: Math.round(height * 0.5)
   readonly property real flangeR: Math.min(height * 0.23, width * 0.09)
   readonly property real packR: flangeR * 0.88
   readonly property real hubR: flangeR * 0.32
@@ -117,7 +117,9 @@ Item {
   function repaint() { tape.requestPaint() }
   // Jump straight to the take when the popout opens; glide while it is open.
   function settle() { Ribbon.snap(shown, geom()); easing = false; layoutRev++; repaint() }
-  function takeChanged() { if (active && visible) easing = true; else settle() }
+  // While closed the FrameAnimation does not run (moving requires active),
+  // so an easing flag left standing costs nothing; settle() on open snaps.
+  function takeChanged() { easing = true }
   Component.onCompleted: settle()
   onArrivedCountChanged: takeChanged()
   onModeChanged: takeChanged()
@@ -175,7 +177,7 @@ Item {
             radius: width / 2
             color: "transparent"
             border.width: 1
-            border.color: Qt.rgba(root.faceColor.r, root.faceColor.g, root.faceColor.b, 0.16)
+            border.color: Qt.rgba(root.faceColor.r, root.faceColor.g, root.faceColor.b, 0.08)
             antialiasing: true
           }
         }

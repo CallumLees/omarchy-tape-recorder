@@ -57,9 +57,9 @@ function binPeak(peaks, count, i0, i1) {
 //
 // Placement is a plain zoom: run k sits at (k + 0.5) / N of the stretch
 // the take covers, N being the take's length in runs (following it on a
-// critically damped spring, so the zoom moves at an even pace). Early on the stretch grows from the middle at the widest
-// spacing; once it fills the gap the whole take compresses uniformly as it
-// grows, at any length.
+// critically damped spring, so the zoom moves at an even pace). Early on the stretch starts at the left reel at the widest
+// spacing and grows rightward; once it fills the gap the whole take
+// compresses uniformly as it grows, at any length.
 //
 // g: x0, x1 (the gap the runs sit in), peaks, count, amplitude, maxPitch
 //    (widest spacing between runs).
@@ -118,7 +118,7 @@ function layout(S, g, nc) {
     var N = Math.max(nc, 1e-3)
     var width = Math.min(span, (g.maxPitch || span) * N)
     var pitch = width / N
-    var a = (g.x0 + g.x1) / 2 - width / 2
+    var a = g.x0
     var xs = new Array(n), hs = new Array(n)
     for (var k = 0; k < n; k++) {
         xs[k] = a + (k + 0.5) * pitch
@@ -145,6 +145,10 @@ function advance(S, g, dt) {
     var T = layout(S, g, S.nc)
     S.T = T
     S.xs = T.xs
+    // S.hs is deliberately not assigned from T.hs: it is the spring state,
+    // carried across frames (sync pushes a 0 for each new run), and the
+    // loop below springs it toward T.hs. Assigning T.hs here would snap
+    // the heights to target every frame and kill the spring.
     var kh = 160, ch = 2 * 0.62 * Math.sqrt(kh)
     var f = 1 - Math.exp(-dt * 9)
     var moving = S.nc !== goal
@@ -408,7 +412,7 @@ function build(g, leadsOnly) {
         var x2 = up ? topX(k + 1) : botX(k + 1)
         var H = taperH(g, (x1 + x2) / 2, foldHeight(hs, gs, k, n))
         if (env) H += (envAt(env, (x1 + x2) / 2) - H) * morph
-        var f = { x1: x1, x2: x2, s: up ? -1 : 1, dir: 1, o: 0, rf: Math.max(w * 0.5, (x2 - x1) / 2) }
+        var f = { x1: x1, x2: x2, s: up ? -1 : 1, rf: Math.max(w * 0.5, (x2 - x1) / 2) }
         shape(f, H)
         return f
     }
@@ -469,8 +473,8 @@ function build(g, leadsOnly) {
         var pf = folds[k - 1], f = folds[k]
         // Leaving the previous fold along its mirrored handle, arriving
         // at this one along its first handle.
-        ops.push(runPiece(pf.x2, pf.y, pf.o * pf.dir, -pf.s * pf.k4,
-                          f.x1, f.y, -f.o * f.dir, f.s * f.k4))
+        ops.push(runPiece(pf.x2, pf.y, 0, -pf.s * pf.k4,
+                          f.x1, f.y, 0, f.s * f.k4))
         if (k < n - 2) ops.push(cubicOf(foldBez(f)))
         else ops.push(cubicOf(subCubic(foldBez(f), 0, 0.5)))
     }
@@ -566,7 +570,8 @@ function taperH(g, x, H) {
 // tape's own thickness just onto each reel's top), so the band narrows
 // smoothly into the tape instead of ending in a vertical edge. Quintic
 // smootherstep: flat at both ends, no corner. Only once the block has
-// filled the gap between the reels (before that it is centred and small).
+// filled the gap between the reels (before that it is anchored left and
+// still growing toward the right reel).
 var LEAD_IN = -6            // fade ends this far past the reel top (onto the rim), so no seam
 var FADE_MAX = 64           // longest fade, from the block's end outward (px)
 function smoother(t) {
