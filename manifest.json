@@ -5,7 +5,7 @@
   "version": "0.7.0",
   "author": "Callum Lees",
   "license": "MIT",
-  "description": "A little cassette in your bar for sampling your mic, your computer's audio, or both. Hit record and the reels spin while the tape between them folds into the live waveform, drag across it to select a part, then drag the clip into a folder or save it to ~/Music/sampleplugin. Right-click the cassette to start and stop recording in the background.",
+  "description": "A plugin designed for sampling and quick audio recording.",
   "kinds": [
     "service",
     "bar-widget"
