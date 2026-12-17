@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "clumzeez.taperecorder",
   "name": "Tape Recorder",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "author": "Callum Lees",
   "license": "MIT",
   "description": "A plugin designed for sampling and quick audio recording.",

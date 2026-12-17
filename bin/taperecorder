@@ -58,6 +58,36 @@ BLOCK = BLOCK_FRAMES * FRAME
 MAX_LAG = RATE * FRAME // 2        # pad the slower recorder past half a second
 # A WAV file's sizes are 32-bit: this is the most frames one can hold.
 WAV_MAX_FRAMES = (0xFFFFFFFF - 64) // FRAME
+# The plugin's own cache (Service.qml's cacheDir), where the take and the
+# clip live.
+CACHE = os.path.abspath(os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+    "clumzeez.taperecorder"))
+
+
+def private_dir(folder):
+    """Make folder, owner-only if it is new. The plugin's own cache is made
+    owner-only even if it already exists; a folder the user chose to save
+    into keeps the permissions it has."""
+    folder = os.path.abspath(folder)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if folder == CACHE or folder.startswith(CACHE + os.sep):
+        d = folder
+        while True:
+            os.chmod(d, 0o700)
+            if d == CACHE:
+                break
+            d = os.path.dirname(d)
+
+
+def private_part(final):
+    """A new staging file beside final: owner-only from the first write and
+    uniquely named, so no one else can read the audio or have linked the
+    name. os.replace keeps its mode when it becomes final. Returns the open
+    file and its path."""
+    fd, path = tempfile.mkstemp(prefix="." + os.path.basename(final) + ".",
+                                suffix=".part", dir=os.path.dirname(os.path.abspath(final)))
+    return os.fdopen(fd, "wb"), path
 
 
 def say(*parts):
@@ -136,8 +166,7 @@ def mix(a, b):
 
 def record(out, system, mic, max_seconds, min_free_mb=256.0):
     folder = os.path.dirname(os.path.abspath(out))
-    os.makedirs(folder, exist_ok=True)
-    part = out + ".part"
+    private_dir(folder)
     stop = {"now": False}
 
     def on_signal(_sig, _frame):
@@ -205,11 +234,13 @@ def record(out, system, mic, max_seconds, min_free_mb=256.0):
             out_lines.say("s", kinds[i])
         return reason
 
-    w = wave.open(part, "wb")
+    f, part = private_part(out)
+    w = wave.open(f, "wb")
     w.setnchannels(CHANNELS)
     w.setsampwidth(WIDTH)
     w.setframerate(RATE)
     said_ready = False
+    ended = False
 
     try:
         while not stop["now"]:
@@ -305,6 +336,7 @@ def record(out, system, mic, max_seconds, min_free_mb=256.0):
                 if free is not None and free < min_free_mb * 1024 * 1024:
                     out_lines.say("limit", "disk")
                     break
+        ended = True
     finally:
         for p in procs:
             if p.poll() is None:
@@ -315,7 +347,15 @@ def record(out, system, mic, max_seconds, min_free_mb=256.0):
             except subprocess.TimeoutExpired:
                 p.kill()
         w.close()
+        f.close()
         out_lines.close()
+        if not ended:
+            # An error, not a stop: the staging file's name is unique, so
+            # nothing would ever reuse or clear it.
+            try:
+                os.remove(part)
+            except OSError:
+                pass
 
     if frames == 0:
         try:
@@ -341,7 +381,7 @@ def unique_path(path):
 
 def trim(src, dst, start, end, unique, clear_dir):
     folder = os.path.dirname(os.path.abspath(dst))
-    os.makedirs(folder, exist_ok=True)
+    private_dir(folder)
     # Snapshot the clips to clear, but delete them only once the source is
     # open and the range is known to be usable: a failed trim must not
     # destroy the previous clip.
@@ -364,15 +404,22 @@ def trim(src, dst, start, end, unique, clear_dir):
         if unique:
             dst = unique_path(dst)
         r.setpos(first)
-        part = dst + ".part"
         remaining = last - first
         chunk = rate if rate > 0 else 65536
-        with wave.open(part, "wb") as w:
-            w.setparams(params)
-            while remaining > 0:
-                n = min(remaining, chunk)
-                w.writeframes(r.readframes(n))
-                remaining -= n
+        f, part = private_part(dst)
+        try:
+            with f, wave.open(f, "wb") as w:
+                w.setparams(params)
+                while remaining > 0:
+                    n = min(remaining, chunk)
+                    w.writeframes(r.readframes(n))
+                    remaining -= n
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
     os.replace(part, dst)
     return {"ok": True, "path": dst, "seconds": (last - first) / float(rate)}
 

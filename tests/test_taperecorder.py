@@ -3,7 +3,8 @@
 
 Covers trim (byte-exact boundaries, --unique, --clear-dir atomicity) and
 record against a fake parec (mixing, peak timestamps, source loss and
-take salvage, the length limit, missing parec, bad arguments).
+take salvage, the length limit, missing parec, bad arguments), and that
+audio is owner-only from the first write.
 Everything happens in a temp directory; nothing touches the real cache.
 """
 
@@ -130,6 +131,37 @@ r = run(["trim", str(D / "nope.wav"), str(D / "x.wav"), "0", "1"])
 check("missing src JSON error", r.returncode == 1 and json.loads(r.stdout).get("ok") is False, r.stdout)
 
 
+# --- owner-only audio -------------------------------------------------------
+
+def mode(path):
+    return os.stat(path).st_mode & 0o777
+
+
+def parts(folder):
+    return [n for n in os.listdir(folder) if n.endswith(".part")]
+
+
+check("trimmed clip owner-only", mode(D / "out.wav") == 0o600, oct(mode(D / "out.wav")))
+check("no staging files left by trim", parts(D) == [] and parts(clip) == [], (parts(D), parts(clip)))
+r = run(["trim", str(src), str(D / "new" / "deeper" / "a.wav"), "0", "0.5"])
+check("trim makes a new folder owner-only", r.returncode == 0 and mode(D / "new" / "deeper") == 0o700,
+      oct(mode(D / "new" / "deeper")))
+mine = D / "chosen"
+mine.mkdir()
+mine.chmod(0o755)
+run(["trim", str(src), str(mine / "a.wav"), "0", "0.5"])
+check("a folder the user chose keeps its mode", mode(mine) == 0o755, oct(mode(mine)))
+xdg = D / "xdg"
+cache = xdg / "clumzeez.taperecorder"
+(cache / "clip").mkdir(parents=True)
+cache.chmod(0o755)
+(cache / "clip").chmod(0o755)
+r = run(["trim", str(src), str(cache / "clip" / "a.wav"), "0", "0.5", "--clear-dir"],
+        env={"XDG_CACHE_HOME": str(xdg)})
+check("the plugin's cache is made owner-only", r.returncode == 0 and mode(cache) == 0o700
+      and mode(cache / "clip") == 0o700, (oct(mode(cache)), oct(mode(cache / "clip"))))
+
+
 # --- record against the fake parec ----------------------------------------
 
 def record(name, flags, env_extra=None, stop_pred=None, timeout=10):
@@ -174,6 +206,8 @@ check("mic peak frames step by one block", len(pframes) >= 4 and
       all(b - a == 1920 for a, b in zip(pframes, pframes[1:])), pframes)
 vals, _ = frame_at(out_path, 0)
 check("mic sample -5000", vals == [-5000, -5000], vals)
+check("take owner-only", mode(out_path) == 0o600, oct(mode(out_path)))
+check("no staging file left by record", parts(D) == [], parts(D))
 
 code, lines, err, out_path = record("both", ["--system", "--mic"], stop_pred=lambda ls: np_(ls) >= 6)
 vals, _ = frame_at(out_path, 0)
