@@ -1,5 +1,7 @@
 # Tape Recorder
 
+![Tape Recorder: record a line from a film, cut it on the tape, eject it and drop it into a DAW](preview.gif)
+
 A little cassette in the Omarchy bar for sampling your microphone, whatever
 your computer is playing, or both. Click it and it opens up full size, in
 a cassette's own 100.4 × 63.8 mm proportions: a label, a window onto the
