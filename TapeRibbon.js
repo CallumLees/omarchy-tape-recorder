@@ -19,11 +19,16 @@ var PEAK_RATE = 25          // peaks per second from the recorder
 var BASE_BIN = 2            // peaks per pleat at most zoom (80 ms)
 
 // Peaks in decibels so quiet passages still read: -48 dBFS is the floor.
+// Below about -43 dBFS is room tone, not signal: gate it to exactly flat,
+// ramping in above that, so silence draws as a straight tape, no squiggle.
 function level(v) {
     if (!(v > 0)) return 0
     var l = (20 * Math.log(v) / Math.LN10 + 48) / 48
     l = l < 0 ? 0 : (l > 1 ? 1 : l)
-    return l * l
+    if (l < 0.1) return 0
+    var g = (l - 0.1) / 0.2
+    g = g > 1 ? 1 : g
+    return l * l * g * g * (3 - 2 * g)
 }
 
 // Loudest level in a window of the take whose edges can fall between
@@ -65,10 +70,12 @@ function binPeak(peaks, count, i0, i1) {
 //    (widest spacing between runs).
 
 var ZOOM_RATE = 14          // how tightly the zoom follows the take (1/s)
+var RISE = 0.36             // seconds a new fold takes to rise out of the tape
 
 function newState() {
     return { runs: [], count: 0, nc: 0, vn: 0, active: 0,
-             xs: [], hs: [], vh: [], gs: [],
+             hist: zeros(HIST_BINS), hn: 0,
+             xs: [], hs: [], vh: [], gs: [], ag: [],
              T: { a: 0, b: 0, pitch: 1, xs: [], hs: [] } }
 }
 
@@ -76,6 +83,79 @@ function resetState(S) {
     var f = newState()
     for (var key in f) S[key] = f[key]
 }
+
+function zeros(n) { var a = new Array(n); for (var i = 0; i < n; i++) a[i] = 0; return a }
+
+// ---- telling sound from the room
+//
+// Every microphone hisses at its own level, and a hiss that hovers round
+// any fixed threshold draws as dots along the level tape. So the take
+// measures its own floor (the quietest tenth of its runs), and a run only
+// counts as sound if it clears that floor by a margin, together with the
+// runs around it. Then anything left that is both short and low on screen
+// is laid flat too: what is drawn is either level tape or a fold tall or
+// wide enough to read as one. Nothing in between is ever a target.
+var HIST_BINS = 250
+var HIST_STEP = 0.004       // of level: the histogram spans 0 to 1
+var GATE_MAX = 0.2          // the gate stays under this while there is louder sound to protect
+var GATE_LOUD = 0.3         // ...or this, when that sound is loud
+var GATE_STEADY = 0.45      // ...or this, when all there is is one steady low level
+function noteLevel(S, lv) {
+    var b = Math.floor(lv / HIST_STEP)
+    S.hist[b < 0 ? 0 : (b >= HIST_BINS ? HIST_BINS - 1 : b)]++
+    S.hn++
+}
+function gateLevel(S) {
+    if (S.hn < 1) return 0.015
+    var lo = S.hn * 0.1, hi = S.hn * 0.9, seen = 0, p10 = -1, p90 = HIST_BINS - 1
+    for (var b = 0; b < HIST_BINS; b++) {
+        seen += S.hist[b]
+        if (p10 < 0 && seen >= lo) p10 = b
+        if (seen >= hi) { p90 = b; break }
+    }
+    p10 *= HIST_STEP; p90 = (p90 + 1) * HIST_STEP
+    var gate = 3 * p10 + 0.015
+    // A low level that barely moves is the room itself: the gate goes
+    // right over it. (Only when low: steady music is not the room.)
+    // Otherwise the gate stops short of the sound there is to show.
+    if (S.hn >= 6 && p90 <= 2 * p10 && gate <= GATE_STEADY) return gate
+    return Math.min(gate, Math.max(GATE_MAX, Math.min(GATE_LOUD, 0.6 * p90)))
+}
+// The height (px) each run is bound for: 0 for the room, its loudness for
+// sound, never less than `low` (the least a fold can be and read as one).
+function heights(S, g, pitch) {
+    var runs = S.runs, n = runs.length, amp = g.amplitude
+    var tw = g.tapeWidth || 2.4
+    var low = tw * 2.5
+    var gate = Math.max(low, gateLevel(S) * amp)
+    var hs = new Array(n), k
+    var sum = 0
+    for (k = 0; k < Math.min(n, 2); k++) sum += runs[k].lv
+    var k0 = 0, k1 = Math.min(n, 2)         // window [k0, k1) holds runs k-2 .. k+2
+    var a = -1, peak = 0
+    for (k = 0; k <= n; k++) {
+        var on = false
+        if (k < n) {
+            if (k + 2 < n && k1 < k + 3) { sum += runs[k1].lv; k1++ }
+            if (k0 < k - 2) { sum -= runs[k0].lv; k0++ }
+            var h = runs[k].lv * amp, m = sum / (k1 - k0) * amp
+            on = h > gate && (m > gate || h > 3 * gate)
+            hs[k] = on ? h : 0
+        }
+        if (on) {
+            if (a < 0) { a = k; peak = 0 }
+            if (hs[k] > peak) peak = hs[k]
+        } else if (a >= 0) {
+            // A stretch of sound ends here: keep it only if it will read.
+            if ((k - a) * pitch < BLIP_W && peak < tw * BLIP_H)
+                for (var j = a; j < k; j++) hs[j] = 0
+            a = -1
+        }
+    }
+    return hs
+}
+var BLIP_W = 24             // px: a stretch of sound narrower than this...
+var BLIP_H = 5              // ...and lower than this many tape widths lies flat
 
 function rangeLevel(peaks, i0, i1) {
     var m = 0
@@ -96,6 +176,7 @@ function sync(S, g) {
                 last.t1 = last.t0 + BASE_BIN
                 last.lv = rangeLevel(peaks, last.t0, last.t1)
                 last.open = false
+                noteLevel(S, last.lv)
                 continue
             }
             if (count > last.t1) {
@@ -106,8 +187,11 @@ function sync(S, g) {
         }
         var end = last ? last.t1 : 0
         if (count <= end) break
-        S.runs.push({ t0: end, t1: count, lv: rangeLevel(peaks, end, count), open: true })
-        S.hs.push(0); S.vh.push(0); S.gs.push(0)
+        // (No further than one run: reaching to the take's end here made
+        // opening the popout on a long take take seconds.)
+        var upTo = Math.min(count, end + BASE_BIN)
+        S.runs.push({ t0: end, t1: upTo, lv: rangeLevel(peaks, end, upTo), open: true })
+        S.hs.push(0); S.vh.push(0); S.gs.push(0); S.ag.push(0)
     }
 }
 
@@ -119,11 +203,8 @@ function layout(S, g, nc) {
     var width = Math.min(span, (g.maxPitch || span) * N)
     var pitch = width / N
     var a = g.x0
-    var xs = new Array(n), hs = new Array(n)
-    for (var k = 0; k < n; k++) {
-        xs[k] = a + (k + 0.5) * pitch
-        hs[k] = g.amplitude * runs[k].lv
-    }
+    var xs = new Array(n), hs = heights(S, g, pitch)
+    for (var k = 0; k < n; k++) xs[k] = a + (k + 0.5) * pitch
     return { a: a, b: a + width, pitch: pitch, xs: xs, hs: hs }
 }
 
@@ -150,15 +231,24 @@ function advance(S, g, dt) {
     // loop below springs it toward T.hs. Assigning T.hs here would snap
     // the heights to target every frame and kill the spring.
     var kh = 160, ch = 2 * 0.62 * Math.sqrt(kh)
-    var f = 1 - Math.exp(-dt * 9)
     var moving = S.nc !== goal
     var first = -1
+    // A settled run whose target has since moved (the floor rose, or the
+    // zoom made a stretch too small to read) springs to the new one.
+    var lim = Math.min(S.active, n)
+    for (var q = 0; q < lim; q++) if (T.hs[q] !== S.hs[q]) { S.active = q; break }
     for (var k = Math.min(S.active, n); k < n; k++) {
         for (i = 0; i < steps; i++) {
             S.vh[k] += (kh * (T.hs[k] - S.hs[k]) - ch * S.vh[k]) * h
             S.hs[k] += S.vh[k] * h
         }
-        S.gs[k] += (1 - S.gs[k]) * f
+        // How far in the run is: a smooth ramp over RISE seconds, so the
+        // fold at the very end of the take is still almost flat. (The tape
+        // leaves that fold for the reel, from above or below it by turns:
+        // if the fold stood tall already, the way out would flick from
+        // side to side with every new fold.)
+        S.ag[k] = Math.min(1, S.ag[k] + dt / RISE)
+        S.gs[k] = S.ag[k] * S.ag[k] * (3 - 2 * S.ag[k])
         if (S.runs[k].open || Math.abs(T.hs[k] - S.hs[k]) > 0.002 || Math.abs(S.vh[k]) > 0.05 || S.gs[k] < 0.999) {
             moving = true
             if (first < 0) first = k
@@ -183,6 +273,7 @@ function snap(S, g) {
     S.hs = T.hs.slice()
     S.vh = T.xs.map(function() { return 0 })
     S.gs = T.xs.map(function() { return 1 })
+    S.ag = S.gs.slice()
     S.active = n
 }
 
@@ -289,9 +380,53 @@ function envelope(g, w) {
             else { var h = hs[j]; h *= h; sw += k; sh += k * h * h }
         }
         e[c] = sw > 0 ? Math.sqrt(Math.sqrt(sh / sw)) : 0
-        e[c] = taperH(g, x, e[c])
+        e[c] = quiet(taperH(g, x, e[c]), g.tapeWidth, e[c])
     }
+    skirts(g, X, e)
     return { X: X, cols: cols, e: e, first: X.length > 2 ? X[1] : x1 }
+}
+
+// Where sound gives way to silence the envelope stops dead: a wall beside
+// the level tape. Each silent stretch gets a skirt at either end instead,
+// the waveform easing down onto the tape the way it does at the take's
+// ends. A skirt is as long as its height asks, but never reaches the
+// middle of a gap between two sounds, so the gap still closes to the tape.
+var SKIRT_MIN = 3           // a silent stretch narrower than this (px) is just a dip
+function skirts(g, X, e) {
+    var xs = g.xs, hs = g.hs, n = xs.length, N = X.length - 1
+    if (n < 2 || N < 2) return
+    var p = Math.max(1e-6, g.pitch), thr = g.tapeWidth * 2
+    var src = e.slice()
+    function at(x) {
+        if (x <= X[0]) return src[0]
+        if (x >= X[N]) return src[N]
+        var i = Math.min(N - 1, Math.max(0, Math.floor(x - X[1]) + 1))
+        while (i > 0 && X[i] > x) i--
+        while (i < N - 1 && X[i + 1] < x) i++
+        var d = X[i + 1] - X[i]
+        return src[i] + (src[i + 1] - src[i]) * (d > 0 ? (x - X[i]) / d : 0)
+    }
+    function fall(u) { return u >= 1 ? 0 : (u <= 0 ? 1 : 1 - smoother(u)) }
+    var c = 0, k = 0
+    while (k < n) {
+        if (hs[k] >= thr) { k++; continue }
+        var ka = k
+        while (k < n && hs[k] < thr) k++
+        var kb = k - 1
+        var xa = xs[ka] - p / 2, xb = xs[kb] + p / 2, G = xb - xa
+        if (G < SKIRT_MIN) continue
+        var first = ka === 0, last = kb === n - 1
+        var hl = first ? 0 : at(xa), hr = last ? 0 : at(xb)
+        var room = first || last ? G : G * 0.45
+        var Ll = Math.min(8 + 0.45 * hl, room), Lr = Math.min(8 + 0.45 * hr, room)
+        while (c < N && X[c] <= xa) c++
+        for (; c <= N && X[c] < xb; c++) {
+            var v = 0
+            if (hl > 0 && Ll > 0) v = hl * fall((X[c] - xa) / Ll)
+            if (hr > 0 && Lr > 0) v = Math.max(v, hr * fall((xb - X[c]) / Lr))
+            if (v > e[c]) e[c] = v
+        }
+    }
 }
 
 function envAt(env, x) {
@@ -301,6 +436,17 @@ function envAt(env, x) {
     var i = x < env.first ? 0 : Math.min(N - 1, Math.floor(x) - env.first + 1)
     var d = X[i + 1] - X[i]
     return env.e[i] + (env.e[i + 1] - env.e[i]) * (d > 0 ? (x - X[i]) / d : 0)
+}
+
+// Room tone sits just over the level gate: a few pixels of height that
+// come and go. Drawn as folds that low they are a row of beads along the
+// tape, so heights under two tape widths lie flat, easing in to their
+// true size by four and a half. `ref` is the height that decides.
+function quiet(H, tw, ref) {
+    var t = (ref - tw * 1.2) / (tw * 1.2)
+    if (t <= 0) return 0
+    if (t >= 1) return H
+    return H * t * t * (3 - 2 * t)
 }
 
 // Same numbers for the same run every frame.
@@ -347,8 +493,8 @@ function foldJitter(k, n) { return 0.84 + rnd(k + 1 < n ? k + 1 : k, 4) * 0.16 }
 // Height of fold k (joining run k and k + 1), from the centre line.
 function foldHeight(hs, gs, k, n) {
     var g1 = gs ? gs[k + 1] : 1
-    var a = hs[k] * g1, b = hs[k + 1]
-    return (a > b ? a : b) * foldJitter(k, n)
+    var a = hs[k], b = hs[k + 1]
+    return (a > b ? a : b) * g1 * foldJitter(k, n)
 }
 
 // The strand as drawable pieces, oldest first. Each piece is a list of path
@@ -356,8 +502,9 @@ function foldHeight(hs, gs, k, n) {
 // tape near the reels doesn't, so it runs onto the reel rims clean), and
 // `w` / `taper` its stroke width (the level tape is full width, the runs
 // may be thinner; the bends between taper from one to the other).
-// g: cy, leftX, rightX (tangent points on the reel tops), rimR (radius of
-// the packs' outer turn, centre line), rimY (reel centre y), xs, hs, gs,
+// g: cy, leftX, rightX (where the level tape starts and ends: the guide
+// rollers), left, right (the way round each reel and roller, from lead()),
+// xs, hs, gs,
 // pitch, lead (widest bend into and out of the pile), tapeWidth, strokeW.
 // With leadsOnly, just the level tape and the two bends (the band draws
 // the runs).
@@ -368,13 +515,27 @@ function build(g, leadsOnly) {
     var w = g.strokeW || tw
     var C = 0.5523
     var pieces = []
-    var wrap = 1.15                    // radians of rim the tape visibly lies on
-
-    // Onto the left reel: along its rim to the tangent point, then level.
-    var la = -Math.PI / 2 - wrap
-    var leftIn = [["move", g.leftX + Math.cos(la) * g.rimR, g.rimY + Math.sin(la) * g.rimR],
-                  ["arc", g.leftX, g.rimY, g.rimR, la, -Math.PI / 2, false]]
-    var rightOut = [["arc", g.rightX, g.rimY, g.rimR, -Math.PI / 2, -Math.PI / 2 + wrap, false]]
+    // Off the left reel: round its pack, across to the guide roller, under
+    // it, then level. The same the other way onto the right reel. Without
+    // leads (g.left, g.right from lead()), just level from leftX to rightX.
+    var L = g.left, R = g.right
+    var leftIn, rightOut
+    if (L) {
+        var la = Math.atan2(L.ty - L.py, L.tx - L.px)
+        leftIn = [["arc", L.px, L.py, L.pr, la, la + 2 * Math.PI, false],
+                  ["line", L.rx, L.ry],
+                  ["arc", L.gx, L.gy, L.gr, L.a, Math.PI / 2, true]]
+    } else {
+        leftIn = [["move", g.leftX, cy]]
+    }
+    if (R) {
+        var ra = Math.atan2(R.ty - R.py, R.tx - R.px)
+        rightOut = [["arc", R.gx, R.gy, R.gr, Math.PI / 2, R.a, true],
+                    ["line", R.tx, R.ty],
+                    ["arc", R.px, R.py, R.pr, ra, ra + 2 * Math.PI, false]]
+    } else {
+        rightOut = []
+    }
 
     if (n < 2) {
         leftIn.push(["line", g.rightX, cy])
@@ -400,7 +561,13 @@ function build(g, leadsOnly) {
     // Fold k joins run k and run k + 1: even folds at the top, round like
     // a semicircle; quiet folds flatten instead of rising past the loudness.
     function shape(f, H) {
-        var ry = Math.min(f.rf, Math.max(H, w))
+        // No floor on the fold radius: at H=0 the fold must vanish onto the
+        // centre line, not bounce a stroke-width above and below it. And a
+        // fold shallower than the tape's own width is near-silence beading
+        // along the tape, one dot per run: below that it lies flat instead.
+        // (Against tw, not the thinned stroke w: crowded runs bead too.)
+        if (H < tw * 0.9) H = 0
+        var ry = Math.min(f.rf, H)
         f.ry = ry
         f.H = Math.max(H, ry)               // height of the apex over the centre line
         f.y = cy + f.s * Math.max(0, H - ry)
@@ -410,8 +577,13 @@ function build(g, leadsOnly) {
         var up = k % 2 === 0
         var x1 = up ? topX(k) : botX(k)
         var x2 = up ? topX(k + 1) : botX(k + 1)
-        var H = taperH(g, (x1 + x2) / 2, foldHeight(hs, gs, k, n))
+        // Judged with the folds either side, so one blip of room tone on
+        // its own stays flat while a quiet sound that lasts still shows.
+        var own = foldHeight(hs, null, k, n)
+        var H = taperH(g, (x1 + x2) / 2, own)
         if (env) H += (envAt(env, (x1 + x2) / 2) - H) * morph
+        // A fold rises with its newer run, whatever height it is bound for.
+        if (gs) H *= gs[k + 1]
         var f = { x1: x1, x2: x2, s: up ? -1 : 1, rf: Math.max(w * 0.5, (x2 - x1) / 2) }
         shape(f, H)
         return f
@@ -441,53 +613,102 @@ function build(g, leadsOnly) {
     }
     function apexY(f) { return cy + f.s * f.H }
 
-    // Lead in: rim, level, then the S up to the first fold's apex.
+    // Lead in: round the reel, under the roller, level, then the S up to
+    // the first fold's apex. Each piece runs a little way into the next,
+    // so no seam shows between them.
     var inPts = []
     for (var pi = cA.pts.length - 1; pi >= 0; pi--)
         inPts.push([axA - cA.pts[pi][0], apexY(fa) - fa.s * cA.pts[pi][1]])
-    leftIn.push(["line", inPts[0][0], cy])
+    inPts.push([axA + LAP, apexY(fa)])
+    leftIn.push(["line", Math.min(inPts[0][0] + LAP, axA), cy])
     pieces.push({ ops: leftIn, edge: false, w: tw })
-    pieces.push({ poly: inPts, edge: true, taper: [tw, w], easeEdge: "start",
-                  fade: { x1: inPts[0][0], y1: cy, x2: axA, y2: apexY(fa), edgeAt: 1 } })
+    pieces.push({ ribbon: inPts, taper: [tw, w], growEdge: "start" })
 
-    // Tangent handles where a run meets a fold, so the strand stays smooth.
-    function runPiece(sx, sy, sdx, sdy, ex, ey, edx, edy) {
-        var L = Math.max(1, Math.abs(ey - sy)) / 3
-        var sl = Math.sqrt(sdx * sdx + sdy * sdy) || 1
-        var el = Math.sqrt(edx * edx + edy * edy) || 1
-        return ["cubic", sx + sdx / sl * L, sy + sdy / sl * L, ex - edx / el * L, ey - edy / el * L, ex, ey]
-    }
-    function foldBez(f) {
-        return [f.x1, f.y, f.x1, f.y + f.s * f.k4, f.x2, f.y + f.s * f.k4, f.x2, f.y]
-    }
-    function cubicOf(q) { return ["cubic", q[2], q[3], q[4], q[5], q[6], q[7]] }
-
-    // All the runs and folds are one path, stroked edge first and face
-    // second, so where runs crowd and touch the tape reads solid.
-    var strand = { ops: [["move", axA, apexY(fa)]], edge: true, w: w,
-                   joint: { x: axA, y: apexY(fa), dx: 1, dy: 0 } }
-    pieces.push(strand)
-    var ops = strand.ops
-    if (fa !== fz) ops.push(cubicOf(subCubic(foldBez(fa), 0.5, 1)))
+    // All the runs and folds are one path from the first fold's apex to
+    // the last one's, stroked edge first and face second, so where runs
+    // crowd and touch the tape reads solid.
+    // (Drawn a few folds at a time: one long path that doubles back on
+    // itself hundreds of times takes the canvas many times longer to
+    // stroke than the same path in short lengths. Each length ends in a
+    // round cap buried in the next, so the joins do not show.)
+    // A length never ends on a flat stretch, and a flat stretch is one
+    // line however many runs it covers: every joint or overlap along a thin
+    // level line shows as a bead, one per run. Lengths meet end to end,
+    // square, at a fold's apex.
+    var ops = null, held = 0
     for (k = 1; k < n - 1; k++) {
-        var pf = folds[k - 1], f = folds[k]
-        // Leaving the previous fold along its mirrored handle, arriving
-        // at this one along its first handle.
-        ops.push(runPiece(pf.x2, pf.y, 0, -pf.s * pf.k4,
-                          f.x1, f.y, 0, f.s * f.k4))
-        if (k < n - 2) ops.push(cubicOf(foldBez(f)))
-        else ops.push(cubicOf(subCubic(foldBez(f), 0, 0.5)))
+        var pa = folds[k - 1]
+        if (!ops || (held >= CHUNK && pa.ry > 0)) {
+            ops = [["move", (pa.x1 + pa.x2) / 2, apexY(pa)]]
+            pieces.push({ ops: ops, edge: true, w: w, cap: "butt" })
+            held = 0
+        }
+        var lastOp = ops[ops.length - 1]
+        if (pa.ry <= 0 && folds[k].ry <= 0 && lastOp[0] === "line" && lastOp.flat)
+            lastOp[1] = (folds[k].x1 + folds[k].x2) / 2
+        else {
+            span(ops, pa, folds[k], cy)
+            if (pa.ry <= 0 && folds[k].ry <= 0) ops[ops.length - 1].flat = true
+        }
+        held++
     }
     // Out: from the last fold's apex, the S down to the level tape.
-    var outPts = []
+    var outPts = [[axZ - LAP, apexY(fz)]]
     for (var qi = 0; qi < cZ.pts.length; qi++)
         outPts.push([axZ + cZ.pts[qi][0], apexY(fz) - fz.s * cZ.pts[qi][1]])
     var tx = outPts[outPts.length - 1][0]
-    pieces.push({ poly: outPts, edge: true, taper: [w, tw], easeEdge: "end",
-                  fade: { x1: axZ, y1: apexY(fz), x2: tx, y2: cy, edgeAt: 0 } })
-    pieces.push({ ops: [["move", tx, cy], ["line", g.rightX, cy]].concat(rightOut), edge: false, w: tw })
+    pieces.push({ ribbon: outPts, taper: [w, tw], growEdge: "end" })
+    pieces.push({ ops: [["move", Math.max(tx - LAP, axZ), cy], ["line", g.rightX, cy]].concat(rightOut), edge: false, w: tw })
     return pieces
 }
+
+var LAP = 0.75              // how far a piece runs into the next (px)
+var CHUNK = 2               // folds stroked as one path
+
+// The strand from one fold's apex to the next one's: the rest of the first
+// fold, the run between them, and the start of the second. Where the take
+// goes quiet a fold lies flat on the centre line: the run into or out of
+// it turns the corner on a round, and a quiet stretch is one straight line
+// (not a run at a time, which left a tick at each).
+function span(ops, pf, f, cy) {
+    var C = 0.5523
+    var pFlat = pf.ry <= 0, fFlat = f.ry <= 0
+    var ax = (pf.x1 + pf.x2) / 2, bx = (f.x1 + f.x2) / 2
+    if (pFlat && fFlat) { ops.push(["line", bx, cy]); return }
+    if (!pFlat && !fFlat) {
+        // Out of the first fold along its handle, into the second along
+        // its own.
+        ops.push(cubicTo(subCubic(bez(pf), 0.5, 1)))
+        var L = Math.max(1, Math.abs(f.y - pf.y)) / 3
+        ops.push(["cubic", pf.x2, pf.y - pf.s * L, f.x1, f.y - f.s * L, f.x1, f.y])
+        ops.push(cubicTo(subCubic(bez(f), 0, 0.5)))
+        return
+    }
+    // One end flat: from the tall fold's apex round a quarter turn, straight
+    // toward the centre line, and round a quarter turn onto it (or the same
+    // backwards). Each turn takes half the height at most, so a low fold is
+    // one soft S.
+    var t = pFlat ? f : pf                      // the tall one
+    var H = t.H
+    var xr = pFlat ? f.x1 : pf.x2               // where the run stands
+    var ry = Math.min(t.rf, H / 2)
+    var rv = Math.min(Math.max(Math.abs((pFlat ? ax : bx) - xr), 0.01), H / 2)
+    var ya = cy + t.s * H                       // the apex
+    var d = -t.s                                // from the apex toward the line
+    if (!pFlat) {
+        ops.push(["cubic", ax + (xr - ax) * C, ya, xr, ya + d * ry * (1 - C), xr, ya + d * ry])
+        ops.push(["line", xr, cy - d * rv])
+        ops.push(["cubic", xr, cy - d * rv * (1 - C), xr + (bx - xr) * (1 - C), cy, bx, cy])
+    } else {
+        ops.push(["cubic", ax + (xr - ax) * C, cy, xr, cy - d * rv * (1 - C), xr, cy - d * rv])
+        ops.push(["line", xr, ya + d * ry])
+        ops.push(["cubic", xr, ya + d * ry * (1 - C), xr + (bx - xr) * (1 - C), ya, bx, ya])
+    }
+}
+function bez(f) {
+    return [f.x1, f.y, f.x1, f.y + f.s * f.k4, f.x2, f.y + f.s * f.k4, f.x2, f.y]
+}
+function cubicTo(q) { return ["cubic", q[2], q[3], q[4], q[5], q[6], q[7]] }
 
 // How the strand leaves the end fold and settles onto the level tape: one
 // wide S. From the fold's apex (heading level) the heading turns up to a
@@ -516,7 +737,7 @@ function endRise(k0, L) {
 function endCurve(k0, H, avail) {
     var Lcap = Math.min(avail, END_M_MAX / k0), L, i
     if (!(Lcap > 2)) Lcap = 2
-    if (H < 0.05) { L = Math.min(Lcap, 8); H = 0 }
+    if (H < 0.05) { L = Math.min(Lcap, 20); H = 0 }
     else if (endRise(k0, Lcap) <= H) { L = Lcap; H = endRise(k0, Lcap) }
     else {
         var lo = 0, hi = Lcap
@@ -535,7 +756,7 @@ function endCurve(k0, H, avail) {
         pts.push([x, y])
     }
     // Pin the end exactly on the tape (the rise was solved, not integrated).
-    var sc = H > 0 ? H / y : 1
+    var sc = H > 0 ? H / y : 0
     for (i = 0; i <= N; i++) pts[i][1] *= sc
     return { L: x, H: H, pts: pts }
 }
@@ -557,8 +778,8 @@ function apexK(rf, ry) {
 // Fold and envelope heights ease down toward the tape near each end of
 // the span, over TAPER_LEN, so the waveform narrows into its ends instead
 // of stopping at full height. It depends only on where a fold is.
-var TAPER_LEN = 62          // px over which heights ease down at each end
-var END_H = 12              // height left at the very end (px)
+var TAPER_LEN = 54          // px over which heights ease down at each end
+var END_H = 10              // height left at the very end (px)
 function taperH(g, x, H) {
     if (g.a === undefined || g.b === undefined) return H
     var t = Math.min(smoother((x - g.a) / TAPER_LEN), smoother((g.b - x) / TAPER_LEN))
@@ -663,6 +884,28 @@ function bandOutline(g, env, w) {
     return ops
 }
 
+// ---- leads
+//
+// The tape leaves the top of a reel's pack and passes under the guide
+// roller beside it: the tangent that crosses between the two circles.
+// Pack (px, py, pr); roller (gx, gy, gr); side -1 for the left reel, +1 for
+// the right. Returns where it leaves the pack (tx, ty), where it meets the
+// roller (rx, ry) and that point's angle on the roller (a).
+function lead(px, py, pr, gx, gy, gr, side) {
+    var mx = -side                       // work in the left reel's frame
+    var dx = (gx - px) * mx, dy = gy - py
+    var d = Math.sqrt(dx * dx + dy * dy) || 1
+    var ux = dx / d, uy = dy / d
+    var c = (pr + gr) / d
+    if (c > 1) c = 1
+    var s = Math.sqrt(1 - c * c)
+    var nx = c * ux + s * uy, ny = c * uy - s * ux
+    return { tx: px + mx * pr * nx, ty: py + pr * ny,
+             rx: gx - mx * gr * nx, ry: gy - gr * ny,
+             gx: gx, gy: gy, gr: gr, px: px, py: py, pr: pr,
+             a: Math.atan2(-ny, -mx * nx) }
+}
+
 function trace(ctx, ops) {
     ctx.beginPath()
     for (var i = 0; i < ops.length; i++) {
@@ -692,96 +935,54 @@ function subCubic(p, t0, t1) {
     return [a[0], a[1], a[0] + da[0] * s, a[1] + da[1] * s, b[0] - db[0] * s, b[1] - db[1] * s, b[0], b[1]]
 }
 
+// A bend between the level tape and the folds, as a filled shape: the
+// curve `pts` given a width that tapers from taper[0] to taper[1], and the
+// dark edge growing out of nothing at the level tape's end. Filled, not
+// stroked a slice at a time: one smooth outline, no caps along the way.
+function ribbonOutline(pts, half) {
+    var n = pts.length, L = [], R = []
+    for (var i = 0; i < n; i++) {
+        var a = pts[i > 0 ? i - 1 : 0], b = pts[i < n - 1 ? i + 1 : n - 1]
+        var dx = b[0] - a[0], dy = b[1] - a[1]
+        var d = Math.sqrt(dx * dx + dy * dy) || 1
+        var h = half(i / (n - 1))
+        L.push([pts[i][0] - dy / d * h, pts[i][1] + dx / d * h])
+        R.push([pts[i][0] + dy / d * h, pts[i][1] - dx / d * h])
+    }
+    return L.concat(R.reverse())
+}
+function fillRibbon(ctx, pc, tw, ew, color, edgePass) {
+    var w0 = pc.taper[0], w1 = pc.taper[1]
+    function width(u) { return w0 + (w1 - w0) * u }
+    function grown(u) { return smoother((pc.growEdge === "start" ? u : 1 - u) / 0.5) }
+    var out = ribbonOutline(pc.ribbon, edgePass
+        ? function(u) { return width(u) / 2 + ew * width(u) / tw * grown(u) }
+        : function(u) { return width(u) / 2 })
+    ctx.beginPath()
+    ctx.moveTo(out[0][0], out[0][1])
+    for (var i = 1; i < out.length; i++) ctx.lineTo(out[i][0], out[i][1])
+    ctx.closePath()
+    ctx.fillStyle = color
+    ctx.fill()
+}
+
+// Every piece's dark edge first, then every face: where two pieces meet,
+// face lies on face and nothing of the edge shows through the join.
 function strokePieces(ctx, g, pieces, face, edge) {
     var tw = g.tapeWidth
     var ew0 = g.edgeWidth || 0
     ctx.lineCap = "butt"
     ctx.lineJoin = "round"
-    for (var i = 0; i < pieces.length; i++) {
-        var pc = pieces[i]
-        var es = edge
-        if (pc.edge && ew0 > 0 && edge && pc.fade) {
-            // Opaque all the way: along the S the edge blends from the
-            // tape's own colour into the edge colour (never the
-            // background, which would show as a dark patch where the
-            // tape lies on a reel), so the outline grows in out of the
-            // tape with no tick and no shadow.
-            var fd = pc.fade
-            es = ctx.createLinearGradient(fd.x1, fd.y1, fd.x2, fd.y2)
-            es.addColorStop(0, fd.edgeAt === 0 ? edge : face)
-            es.addColorStop(1, fd.edgeAt === 0 ? face : edge)
-        }
-        var w
-        if (pc.poly) {
-            // A long bend from one width to another: one short segment at a
-            // time, the width easing along it (butt ends, they overlap
-            // by less than a pixel at these angles).
-            var pp = pc.poly, ns = pp.length - 1, pass2, j2
-            for (pass2 = 0; pass2 < 2; pass2++) {
-                if (pass2 === 0 && !(pc.edge && ew0 > 0 && edge)) continue
-                for (j2 = 0; j2 < ns; j2++) {
-                    var sw2 = pc.taper[0] + (pc.taper[1] - pc.taper[0]) * (j2 + 0.5) / ns
-                    // Edge with butt ends (a round one would notch the
-                    // tape), face with round ones (no gap between pieces).
-                    ctx.lineCap = pass2 === 0 ? "butt" : "round"
-                    ctx.beginPath()
-                    ctx.moveTo(pp[j2][0], pp[j2][1])
-                    ctx.lineTo(pp[j2 + 1][0], pp[j2 + 1][1])
-                    ctx.strokeStyle = pass2 === 0 ? es : face
-                    // The edge grows from nothing at the tape end.
-                    var grow = 1
-                    if (pc.easeEdge) {
-                        var pos = pc.easeEdge === "start" ? (j2 + 0.5) / ns : 1 - (j2 + 0.5) / ns
-                        grow = smoother(pos / 0.5)
-                    }
-                    ctx.lineWidth = pass2 === 0 ? sw2 + 2 * ew0 * sw2 / tw * grow : sw2
-                    ctx.stroke()
-                }
-            }
-            ctx.lineCap = "butt"
-            continue
-        }
-        if (pc.taper) {
-            // A bend from one width to another: short overlapping slices.
-            var m = pc.ops[0], c = pc.ops[1]
-            var P = [m[1], m[2], c[1], c[2], c[3], c[4], c[5], c[6]]
-            var SL = 8, pass, j
-            for (pass = 0; pass < 2; pass++) {
-                if (pass === 0 && !(pc.edge && ew0 > 0 && edge)) continue
-                for (j = 0; j < SL; j++) {
-                    var t0 = Math.max(0, (j - 0.3) / SL), t1 = Math.min(1, (j + 1.3) / SL)
-                    var q = subCubic(P, j === 0 ? 0 : t0, j === SL - 1 ? 1 : t1)
-                    var sw = pc.taper[0] + (pc.taper[1] - pc.taper[0]) * (j + 0.5) / SL
-                    ctx.beginPath()
-                    ctx.moveTo(q[0], q[1])
-                    ctx.bezierCurveTo(q[2], q[3], q[4], q[5], q[6], q[7])
-                    ctx.strokeStyle = pass === 0 ? es : face
-                    ctx.lineWidth = pass === 0 ? sw + 2 * ew0 * sw / tw : sw
-                    ctx.stroke()
-                }
-            }
-            w = pc.taper[0]
-        } else {
-            w = pc.w || tw
+    for (var pass = edge && ew0 > 0 ? 0 : 1; pass < 2; pass++) {
+        for (var i = 0; i < pieces.length; i++) {
+            var pc = pieces[i]
+            if (pass === 0 && !pc.edge && !pc.ribbon) continue
+            if (pc.ribbon) { fillRibbon(ctx, pc, tw, ew0, pass === 0 ? edge : face, pass === 0); continue }
+            var w = pc.w || tw
+            ctx.lineCap = pc.cap || "butt"
             trace(ctx, pc.ops)
-            if (pc.edge && ew0 > 0 && edge) {
-                ctx.strokeStyle = es
-                ctx.lineWidth = w + 2 * ew0 * w / tw
-                ctx.stroke()
-            }
-            ctx.strokeStyle = face
-            ctx.lineWidth = w
-            ctx.stroke()
-        }
-        // Seal the seam where this piece meets the last one: the edge's
-        // square end would otherwise leave a hairline across the tape.
-        var jt = pc.joint
-        if (jt) {
-            ctx.beginPath()
-            ctx.moveTo(jt.x - jt.dx * w, jt.y - jt.dy * w)
-            ctx.lineTo(jt.x + jt.dx * w, jt.y + jt.dy * w)
-            ctx.strokeStyle = face
-            ctx.lineWidth = w
+            ctx.strokeStyle = pass === 0 ? edge : face
+            ctx.lineWidth = pass === 0 ? w + 2 * ew0 * w / tw : w
             ctx.stroke()
         }
     }
@@ -840,7 +1041,7 @@ function paint(ctx, g) {
             ctx.rect(tr, 0, Math.max(0, g.w - tr), g.h)
             ctx.clip()
             var plain = []
-            for (var pi = 0; pi < pieces.length; pi++) if (!pieces[pi].edge) plain.push(pieces[pi])
+            for (var pi = 0; pi < pieces.length; pi++) if (!pieces[pi].edge && !pieces[pi].ribbon) plain.push(pieces[pi])
             strokePieces(ctx, gg, plain, face, edge)
             ctx.restore()
         }

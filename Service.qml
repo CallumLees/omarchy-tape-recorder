@@ -28,10 +28,19 @@ Item {
   readonly property int rate: 48000
 
   // ---- settings, pushed by the bar widget from its shell.json entry
+  // The shell setting wins when present; otherwise the folder chosen in
+  // the popout (remembered in the state file below) applies; otherwise
+  // the default. folderSetting is the effective path, unexpanded forms
+  // kept in the two backing properties.
+  property string shellFolderSetting: ""
+  property string stateFolder: ""
   property string folderSetting: ""
-  property int maxMinutes: 10
+  property int maxMinutes: 0
   readonly property string saveFolder: folderSetting !== "" ? expandHome(folderSetting) : home + "/Music/sampleplugin"
   readonly property string saveFolderLabel: home !== "" && (saveFolder === home || saveFolder.indexOf(home + "/") === 0) ? "~" + saveFolder.slice(home.length) : saveFolder
+  function applyFolderSetting() {
+    folderSetting = shellFolderSetting !== "" ? expandHome(shellFolderSetting) : stateFolder
+  }
 
   // ---- remembered between sessions
   // Sources: the microphone is on and system audio off until changed.
@@ -51,14 +60,31 @@ Item {
   property string takeStamp: ""
   property bool micInTake: false
   property bool systemInTake: false
+  // How far the reels have changed over, 0..1, for the popout's reels and
+  // the bar's hubs alike. Quickly at first and ever more slowly, so even a
+  // ten-second take visibly moves tape across, and fully over at ten
+  // minutes (or the longest take allowed, if shorter).
+  readonly property real tapeUsed: {
+    var seconds = recording ? elapsed : hasTake ? duration : 0
+    var full = maxMinutes > 0 ? Math.min(600, maxMinutes * 60) : 600
+    var tau = full / 5
+    return Math.min(1, (1 - Math.exp(-seconds / tau)) / (1 - Math.exp(-full / tau)))
+  }
 
   // ---- the crop, as fractions of the take
   property real cropStart: 0
   property real cropEnd: 1
   readonly property real clipSeconds: Math.max(0, (cropEnd - cropStart) * duration)
-  readonly property string clipName: "sample-" + takeStamp + ".wav"
+  // The user's name for this take's clip, without ".wav"; empty means the
+  // timestamped default. Kept across re-crops, cleared with the take.
+  property string customClipName: ""
+  readonly property string clipName: customClipName !== "" ? customClipName + ".wav" : "sample-" + takeStamp + ".wav"
   property string clipPath: ""
   property bool clipReady: false
+  // The clip last put on the clipboard (Eject), so a rename, which cuts the
+  // clip under a new name and clears the old file, can put the new one
+  // there in its place. Cleared with the take.
+  property string copiedPath: ""
 
   // ---- preview and saving
   property bool playing: false
@@ -83,24 +109,39 @@ Item {
   }
 
   function configure(folder, minutes) {
-    folderSetting = String(folder || "")
+    shellFolderSetting = String(folder || "")
+    applyFolderSetting()
     var m = Number(minutes)
-    maxMinutes = isFinite(m) && m > 0 ? Math.min(60, Math.max(1, Math.round(m))) : 10
+    // 0: no limit (the take runs until stopped, the disk is nearly full,
+    // or a WAV file can hold no more).
+    maxMinutes = isFinite(m) && m > 0 ? Math.min(720, Math.max(1, Math.round(m))) : 0
   }
 
-  function saveSources() {
+  function saveState() {
     if (canRecord && error.indexOf("Turn on") === 0) error = ""
-    stateFile.setText(JSON.stringify({ mic: includeMic, system: includeSystem }) + "\n")
+    stateFile.setText(JSON.stringify({ mic: includeMic, system: includeSystem, folder: stateFolder }) + "\n")
   }
   function setIncludeMic(on) {
     if (includeMic === !!on) return
     includeMic = !!on
-    saveSources()
+    saveState()
   }
   function setIncludeSystem(on) {
     if (includeSystem === !!on) return
     includeSystem = !!on
-    saveSources()
+    saveState()
+  }
+
+  // The popout's folder form lands here. "~" expands, a
+  // bare relative path is taken under the home directory, trailing
+  // slashes go; empty clears back to the shell setting or the default.
+  function setSaveFolder(path) {
+    var s = expandHome(String(path || ""))
+    if (s !== "" && s.charAt(0) !== "/") s = home + "/" + s
+    while (s.length > 1 && s.charAt(s.length - 1) === "/") s = s.slice(0, s.length - 1)
+    stateFolder = s
+    applyFolderSetting()
+    saveState()
   }
 
   // ---- recording
@@ -127,6 +168,8 @@ Item {
     cropEnd = 1
     clipReady = false
     clipPath = ""
+    copiedPath = ""
+    customClipName = ""
     takeStamp = stamp()
     micInTake = includeMic
     systemInTake = includeSystem
@@ -160,6 +203,8 @@ Item {
     } else if (kind === "done") {
       duration = (Number(parts[1]) || 0) / rate
     } else if (kind === "limit") {
+      if (parts[1] === "disk") error = "Stopped: the disk is nearly full"
+      else if (parts[1] === "size") error = "Stopped: a WAV file can hold no more (about 6 hours)"
       status = "stopping"
     } else if (kind === "s") {
       // A source stopped: what is still in the take is the truth from here.
@@ -203,6 +248,28 @@ Item {
     clipReady = false
     if (playing) stopPreview()
     clipTimer.restart()
+  }
+
+  // A clip name typed by the user: trimmed, ".wav" taken off if they typed
+  // it, path separators and control characters flattened, capped in
+  // length. Empty (or all punctuation) reverts to the timestamped default.
+  function sanitizeClipName(name) {
+    var s = String(name || "").replace(/^\s+|\s+$/g, "")
+    s = s.replace(/\.wav$/i, "")
+    s = s.replace(/[/\\\x00-\x1f\x7f]/g, "-")
+    s = s.replace(/^[\s.]+/, "").replace(/[\s.]+$/, "")
+    return s.slice(0, 80)
+  }
+
+  function renameClip(name) {
+    if (!hasTake) return
+    var base = sanitizeClipName(name)
+    var current = customClipName !== "" ? customClipName : "sample-" + takeStamp
+    if (base === current) return
+    customClipName = base
+    lastSaved = ""
+    stopPreview()
+    prepareClip()
   }
 
   property int clipGeneration: 0
@@ -267,6 +334,7 @@ Item {
     elapsed = 0
     duration = 0
     clipReady = false
+    customClipName = ""
     lastSaved = ""
     error = ""
     var files = [takePath]
@@ -274,10 +342,12 @@ Item {
     cleanup.command = helper.concat(["discard"]).concat(files)
     cleanup.running = true
     clipPath = ""
+    copiedPath = ""
   }
 
   function copyClip() {
     if (!clipReady || copier.running) return
+    copiedPath = clipPath
     copier.command = ["wl-copy", "--type", "text/uri-list", "file://" + encodeURI(clipPath)]
     copier.running = true
   }
@@ -354,6 +424,8 @@ Item {
         if (r && r.ok && root.hasTake && clipJob.generation === root.clipGeneration) {
           root.clipPath = String(r.path)
           root.clipReady = !clipTimer.running
+          // Renamed since it was copied: the clipboard's file is gone.
+          if (root.clipReady && root.copiedPath !== "" && root.copiedPath !== root.clipPath) root.copyClip()
         } else if (root.hasTake && clipJob.generation === root.clipGeneration && !clipJob.pending) {
           root.error = r && r.error ? "Could not cut the clip: " + r.error : "Could not cut the clip"
         }
@@ -414,6 +486,10 @@ Item {
         // Older builds saved only includeMic; the new defaults win over it.
         if (s.mic !== undefined) root.includeMic = !!s.mic
         if (s.system !== undefined) root.includeSystem = !!s.system
+        if (s.folder !== undefined) {
+          root.stateFolder = String(s.folder || "")
+          root.applyFolderSetting()
+        }
       } catch (e) {}
     }
   }

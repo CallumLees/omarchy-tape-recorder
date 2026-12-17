@@ -116,6 +116,11 @@ check("clear-dir atomic on missing src", r.returncode == 1 and (clip / "sample-o
 r = run(["trim", str(src), str(clip / "sample-x.wav"), "1.0", "1.0", "--clear-dir"])
 check("clear-dir atomic on empty selection", r.returncode == 1 and (clip / "sample-old.wav").exists(), r.stdout)
 
+(clip / "custom-old.wav").write_bytes(b"old")
+r = run(["trim", str(src), str(clip / "sample-y.wav"), "0", "0.5", "--clear-dir"])
+check("clear-dir removes renamed clips too", r.returncode == 0 and not (clip / "custom-old.wav").exists()
+      and not (clip / "sample-old.wav").exists() and (clip / "sample-y.wav").exists(), r.stdout)
+
 r = run(["trim", str(src), str(D / "empty.wav"), "1.0", "1.0"])
 res = json.loads(r.stdout)
 check("empty selection JSON error, no file",
@@ -223,9 +228,69 @@ if (D / "limited.wav").exists():
     _, nf = frame_at(D / "limited.wav", 0)
     check("limited frames <= 9600", nf <= 9600, nf)
 
+# No cap: the take runs on until told to stop (here, until the disk guard
+# trips, asked for more free space than any disk has).
+p = subprocess.run([PY, TR, "record", str(D / "nodisk.wav"), "--mic", "--max-seconds", "0",
+                    "--min-free-mb", "1e12"], capture_output=True, text=True, env=env, timeout=10)
+check("disk guard: limit disk + exit0", "limit disk" in p.stdout and "done" in p.stdout and p.returncode == 0,
+      (p.returncode, p.stdout[-160:]))
+r = run(["record", str(D / "bad2.wav"), "--min-free-mb"])
+check("bad --min-free-mb clean error", r.returncode == 2 and r.stdout.startswith("e "), (r.returncode, r.stdout))
+p = subprocess.Popen([PY, TR, "record", str(D / "endless.wav"), "--mic", "--max-seconds", "0"],
+                     stdout=subprocess.PIPE, text=True, env=env)
+time.sleep(1.2)
+p.send_signal(signal.SIGTERM)
+out, _ = p.communicate(timeout=10)
+check("no cap: runs until stopped, no limit line", "limit" not in out and "done" in out and p.returncode == 0,
+      (p.returncode, out[-160:]))
+
 (D / "todel.wav").write_text("x")
 r = run(["discard", str(D / "todel.wav"), str(D / "absent.wav")])
 check("discard removes, absent ok", r.returncode == 0 and not (D / "todel.wav").exists())
+
+# --- reenter (Hyprland before the Lua config) ------------------------------
+
+HYPRCTL = '''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_HYPR_LOG"], "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if args == ["-j", "activewindow"]:
+    print(json.dumps({"class": "Ableton Live 12", "xwayland": os.environ.get("FAKE_XW") == "1"}))
+elif args == ["-j", "cursorpos"]:
+    print(json.dumps({"x": 640.6, "y": 480.2}))
+elif args[:1] == ["--batch"]:
+    print("ok\\n\\nok")
+else:
+    sys.exit(1)
+'''
+hyprbin = D / "hyprbin"
+hyprbin.mkdir()
+(hyprbin / "hyprctl").write_text(HYPRCTL)
+(hyprbin / "hyprctl").chmod(0o755)
+
+
+def reenter_run(xwayland, args=("2300", "120")):
+    log = D / ("hypr-%s.log" % xwayland)
+    log.write_text("")
+    r = run(["reenter"] + list(args), env={"PATH": str(hyprbin) + ":/usr/bin:/bin",
+                                          "FAKE_HYPR_LOG": str(log), "FAKE_XW": xwayland})
+    calls = [json.loads(l) for l in log.read_text().splitlines()]
+    return r, calls
+
+
+r, calls = reenter_run("1")
+check("reenter over XWayland: card and straight back", r.returncode == 0 and r.stdout.strip() == "moved"
+      and calls[-1] == ["--batch", "dispatch movecursor 2300 120 ; dispatch movecursor 641 480"],
+      (r.stdout, calls))
+r, calls = reenter_run("0")
+check("reenter over a Wayland window leaves the pointer", r.stdout.strip() == "skip"
+      and not any(c[:1] == ["--batch"] for c in calls), (r.stdout, calls))
+r = run(["reenter", "2300", "120"], env={"PATH": str(D / "emptybin")})
+check("reenter without hyprctl fails cleanly", r.returncode == 1 and r.stdout.strip() == "failed"
+      and "Traceback" not in r.stderr, (r.returncode, r.stdout, r.stderr[:200]))
+r = run(["reenter", "x"])
+check("reenter bad args", r.returncode == 2 and r.stdout.strip() == "failed", (r.returncode, r.stdout))
 
 print("\nRESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

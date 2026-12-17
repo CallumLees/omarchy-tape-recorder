@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tape Recorder's audio helper. Standard library only; records through parec.
 
-  taperecorder record OUT [--system] [--mic] [--max-seconds N]
+  taperecorder record OUT [--system] [--mic] [--max-seconds N] [--min-free-mb N]
       Records what the computer is playing (--system, the default output's
       monitor), the default input (--mic), or both mixed, into a 48 kHz
       16-bit stereo WAV at OUT. With neither flag it records --system. Prints one line per event on stdout:
@@ -9,7 +9,11 @@
         p PEAK FRAMES         every 40 ms: peak 0..1 and frames covered so far
         s SOURCE [REASON]     a source stopped (mic/system): the take carries
                               on without it, or ends keeping what was recorded
-        limit                 the length cap was reached; stopping
+        limit [WHY]           the take had to end here; stopping. WHY is
+                              empty for --max-seconds (0 or absent: no
+                              cap), `disk` when the disk has less than
+                              --min-free-mb left (256 by default), `size`
+                              at the most a WAV file can hold (about 6 h)
         done FRAMES           the WAV is closed and complete
         e MESSAGE             something went wrong (exit status 1)
       SIGTERM, SIGINT or SIGHUP stops the take cleanly. If a source stops
@@ -18,17 +22,27 @@
   taperecorder trim SRC DST START END [--unique] [--clear-dir]
       Writes the part of SRC between START and END seconds to DST.
       --unique adds -2, -3... when DST exists. --clear-dir first removes
-      the other sample-*.wav files in DST's folder (for the drag clip).
+      the other .wav files in DST's folder (for the drag clip, whose name
+      the user may have changed from the sample-* default).
       Prints a JSON object: {"ok": true, "path": ..., "seconds": ...}.
 
   taperecorder discard PATH...
       Removes the given cache files, if they exist.
+
+  taperecorder reenter X Y
+      While a clip is being dragged, on Hyprland before the Lua config: if
+      the window with the keyboard is an XWayland window, moves the pointer
+      to X,Y (a point on the popout's card) and straight back, so the drag
+      enters that window again (see reenter() below). Prints `moved`,
+      `skip` (not an XWayland window) or `failed`.
+
 """
 
 import array
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,6 +56,8 @@ FRAME = CHANNELS * WIDTH
 BLOCK_FRAMES = RATE // 25          # 40 ms per peak
 BLOCK = BLOCK_FRAMES * FRAME
 MAX_LAG = RATE * FRAME // 2        # pad the slower recorder past half a second
+# A WAV file's sizes are 32-bit: this is the most frames one can hold.
+WAV_MAX_FRAMES = (0xFFFFFFFF - 64) // FRAME
 
 
 def say(*parts):
@@ -118,8 +134,9 @@ def mix(a, b):
                              for s in map(int.__add__, a, b)))
 
 
-def record(out, system, mic, max_seconds):
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+def record(out, system, mic, max_seconds, min_free_mb=256.0):
+    folder = os.path.dirname(os.path.abspath(out))
+    os.makedirs(folder, exist_ok=True)
     part = out + ".part"
     stop = {"now": False}
 
@@ -161,6 +178,10 @@ def record(out, system, mic, max_seconds):
     frames = 0
     peak_frames = 0
     max_frames = int(max_seconds * RATE) if max_seconds > 0 else 0
+    why = ""
+    if not max_frames or max_frames > WAV_MAX_FRAMES:
+        max_frames, why = WAV_MAX_FRAMES, "size"
+    next_disk_check = 0
     failure = ""
 
     out_lines = Outbox()
@@ -259,7 +280,7 @@ def record(out, system, mic, max_seconds):
             if not said_ready:
                 out_lines.say("ready")
                 said_ready = True
-            if max_frames and frames + len(data) // FRAME > max_frames:
+            if frames + len(data) // FRAME > max_frames:
                 data = data[:(max_frames - frames) * FRAME]
             w.writeframesraw(data)
             frames += len(data) // FRAME
@@ -270,9 +291,20 @@ def record(out, system, mic, max_seconds):
                 peak = max(max(block), -min(block)) / 32768.0
                 peak_frames += BLOCK_FRAMES
                 out_lines.say("p", "%.4f" % min(1.0, peak), peak_frames)
-            if max_frames and frames >= max_frames:
-                out_lines.say("limit")
+            if frames >= max_frames:
+                out_lines.say("limit", why) if why else out_lines.say("limit")
                 break
+            # With no cap on length, the disk is the cap: stop while there
+            # is still room to close the file and cut a clip from it.
+            if frames >= next_disk_check:
+                next_disk_check = frames + RATE * 2
+                try:
+                    free = shutil.disk_usage(folder).free
+                except OSError:
+                    free = None
+                if free is not None and free < min_free_mb * 1024 * 1024:
+                    out_lines.say("limit", "disk")
+                    break
     finally:
         for p in procs:
             if p.poll() is None:
@@ -315,8 +347,7 @@ def trim(src, dst, start, end, unique, clear_dir):
     # destroy the previous clip.
     doomed = []
     if clear_dir:
-        doomed = [name for name in os.listdir(folder)
-                  if name.startswith("sample-") and name.endswith(".wav")]
+        doomed = [name for name in os.listdir(folder) if name.endswith(".wav")]
     with wave.open(src, "rb") as r:
         rate = r.getframerate()
         total = r.getnframes()
@@ -346,6 +377,45 @@ def trim(src, dst, start, end, unique, clear_dir):
     return {"ok": True, "path": dst, "seconds": (last - first) / float(rate)}
 
 
+# Hyprland (0.57.2, and its main branch as of December 2026) hands a drag to
+# an XWayland window only through the window that has the keyboard, and when
+# the keyboard then moves to that window it puts the clipboard there through
+# the same slot (CXWM::createX11DataOffer clears it first): the drag's offer
+# is gone, the drop never reaches the window, and the drag's source is never
+# told it ended. Entering the window again once it has the keyboard gives the
+# drag a fresh offer that lasts. Pointer focus is what makes Hyprland enter a
+# window, so the pointer steps onto the card (a surface that never takes the
+# keyboard while a clip is out) and straight back.
+#
+# BarWidget.qml does this itself in one Lua call (hyprctl repl), which is
+# quicker than starting Python. This is the fallback for Hyprland before the
+# Lua config, through dispatchers: two calls apart, so the pointer can come
+# back a few pixels short if it was moving.
+
+
+def hyprctl(*args):
+    try:
+        done = subprocess.run(["hyprctl"] + list(args), capture_output=True,
+                              text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def reenter(x, y):
+    try:
+        window = json.loads(hyprctl("-j", "activewindow") or "")
+        if not window.get("xwayland"):
+            return "skip"
+        pos = json.loads(hyprctl("-j", "cursorpos") or "")
+        back = (int(round(pos["x"])), int(round(pos["y"])))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "failed"
+    batch = "dispatch movecursor %d %d ; dispatch movecursor %d %d" % ((x, y) + back)
+    out = hyprctl("--batch", batch)
+    return "moved" if out is not None and "ok" in out else "failed"
+
+
 def main(argv):
     if len(argv) < 2:
         sys.stderr.write(__doc__)
@@ -361,12 +431,20 @@ def main(argv):
             except (IndexError, ValueError):
                 say("e", "Bad --max-seconds value")
                 return 2
+        min_free_mb = 256.0
+        if "--min-free-mb" in args:
+            try:
+                min_free_mb = float(args[args.index("--min-free-mb") + 1])
+            except (IndexError, ValueError):
+                say("e", "Bad --min-free-mb value")
+                return 2
+        valued = ("--max-seconds", "--min-free-mb")
         paths = [a for i, a in enumerate(args)
-                 if not a.startswith("--") and (i == 0 or args[i - 1] != "--max-seconds")]
+                 if not a.startswith("--") and (i == 0 or args[i - 1] not in valued)]
         if not paths:
             say("e", "No output file given")
             return 2
-        return record(paths[0], system, mic, max_seconds)
+        return record(paths[0], system, mic, max_seconds, min_free_mb)
     if cmd == "trim":
         flags = {a for a in args if a.startswith("--")}
         rest = [a for a in args if not a.startswith("--")]
@@ -378,6 +456,15 @@ def main(argv):
             return 1
         print(json.dumps(result), flush=True)
         return 0
+    if cmd == "reenter":
+        try:
+            x, y = int(round(float(args[0]))), int(round(float(args[1])))
+        except (IndexError, ValueError):
+            print("failed", flush=True)
+            return 2
+        result = reenter(x, y)
+        print(result, flush=True)
+        return 0 if result != "failed" else 1
     if cmd == "discard":
         for path in args:
             try:

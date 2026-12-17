@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "clumzeez.taperecorder",
   "name": "Tape Recorder",
-  "version": "0.3.10",
+  "version": "0.7.0",
   "author": "Callum Lees",
   "license": "MIT",
-  "description": "Two tape reels in your bar for sampling your mic, your computer's audio, or both. Hit record and the reels spin while the tape between them folds into the live waveform, drag across it to select a part, then drag the clip into a folder or save it to ~/Music/sampleplugin. Right-click the reels to start and stop recording in the background.",
+  "description": "A little cassette in your bar for sampling your mic, your computer's audio, or both. Hit record and the reels spin while the tape between them folds into the live waveform, drag across it to select a part, then drag the clip into a folder or save it to ~/Music/sampleplugin. Right-click the cassette to start and stop recording in the background.",
   "kinds": [
     "service",
     "bar-widget"
@@ -17,13 +17,13 @@
   },
   "barWidget": {
     "displayName": "Tape Recorder",
-    "description": "Record and crop audio samples from tape reels in the bar",
+    "description": "Record and crop audio samples from a cassette in the bar",
     "category": "Audio",
     "allowMultiple": false,
-    "defaultSection": "centerEnd",
+    "defaultSection": "right",
     "defaults": {
       "folder": "",
-      "maxMinutes": 10
+      "maxMinutes": 0
     },
     "schema": [
       {
@@ -37,11 +37,11 @@
         "key": "maxMinutes",
         "type": "integer",
         "label": "Longest take (minutes)",
-        "description": "A take stops by itself after this long. About 11 MB per minute.",
-        "min": 1,
-        "max": 60,
+        "description": "A take stops by itself after this long. 0 means no limit. About 11 MB per minute.",
+        "min": 0,
+        "max": 720,
         "step": 1,
-        "defaultValue": 10
+        "defaultValue": 0
       }
     ]
   }
